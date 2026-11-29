@@ -43,6 +43,18 @@ func TestForegroundProcessForPIDReadsCurrentProcess(t *testing.T) {
 	if wantSessionID := strconv.FormatUint(uint64(sessionID), 10); got.SessionID != wantSessionID {
 		t.Errorf("session ID = %q, want %q", got.SessionID, wantSessionID)
 	}
+
+	var created, exited, kernel, userTime windows.Filetime
+	if err := windows.GetProcessTimes(windows.CurrentProcess(), &created, &exited, &kernel, &userTime); err != nil {
+		t.Fatalf("read test process creation time: %v", err)
+	}
+	wantTarget := WindowTarget{
+		PID:              pid,
+		ProcessCreatedAt: uint64(created.HighDateTime)<<32 | uint64(created.LowDateTime),
+	}
+	if got.Target != wantTarget {
+		t.Errorf("process target = %+v, want %+v", got.Target, wantTarget)
+	}
 }
 
 func TestForegroundProcessForPIDRejectsZero(t *testing.T) {

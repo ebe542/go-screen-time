@@ -128,14 +128,14 @@ type recordingObservationProcessor struct {
 	observations []tracking.Observation
 }
 
-func (p *recordingObservationProcessor) Process(
+func (p *recordingObservationProcessor) ProcessWithWarning(
 	observation tracking.Observation,
-) (managedapps.AccessDecision, error) {
+) (Decision, error) {
 	p.observations = append(p.observations, observation)
 	if observation.State == tracking.ObservationForeground {
-		return managedapps.AccessAllowed, nil
+		return Decision{Access: managedapps.AccessAllowed}, nil
 	}
-	return "", nil
+	return Decision{}, nil
 }
 
 func assertRoutedObservations(t *testing.T, got, want []tracking.Observation) {

@@ -28,6 +28,7 @@ type pipeEvent struct {
 	connectionID uint64
 	peer         observationpipe.PeerIdentity
 	observation  tracking.Observation
+	reply        chan control.Decision
 	err          error
 }
 
@@ -121,15 +122,16 @@ func Serve(
 
 			observation := event.observation
 			observation.At = at
-			decision, err := intake.Accept(event.connectionID, observation)
+			decision, err := intake.AcceptWithWarning(event.connectionID, observation)
 			if err != nil {
 				return fmt.Errorf("process foreground observation: %w", err)
 			}
+			event.reply <- decision
 			if report != nil {
 				report(Report{
 					ConnectionID: event.connectionID,
 					Observation:  observation,
-					Decision:     decision,
+					Decision:     decision.Access,
 				})
 			}
 		}
@@ -151,22 +153,46 @@ func readHelper(
 			if firstPeer == (observationpipe.PeerIdentity{}) {
 				firstPeer = peer
 			} else if peer != firstPeer {
-				err = errors.New("windows identity changed on an existing observation connection")
+				err = errors.New("Windows identity changed on an existing observation connection")
 			}
 		}
-
-		select {
-		case <-ctx.Done():
+		if err != nil {
+			sendPipeEvent(ctx, events, pipeEvent{connectionID: id, err: err})
 			return
-		case events <- pipeEvent{
+		}
+
+		reply := make(chan control.Decision, 1)
+		if !sendPipeEvent(ctx, events, pipeEvent{
 			connectionID: id,
 			peer:         peer,
 			observation:  observation,
-			err:          err,
-		}:
-		}
-		if err != nil {
+			reply:        reply,
+		}) {
 			return
 		}
+
+		var decision control.Decision
+		select {
+		case <-ctx.Done():
+			return
+		case decision = <-reply:
+		}
+
+		writeCtx, cancelWrite := context.WithTimeout(ctx, 5*time.Second)
+		err = receiver.Reply(writeCtx, decision)
+		cancelWrite()
+		if err != nil {
+			sendPipeEvent(ctx, events, pipeEvent{connectionID: id, err: err})
+			return
+		}
+	}
+}
+
+func sendPipeEvent(ctx context.Context, events chan<- pipeEvent, event pipeEvent) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case events <- event:
+		return true
 	}
 }

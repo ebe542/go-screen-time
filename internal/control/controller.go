@@ -7,12 +7,14 @@ import (
 
 	"github.com/ebe542/go-screen-time/internal/managedapps"
 	"github.com/ebe542/go-screen-time/internal/tracking"
+	"github.com/ebe542/go-screen-time/internal/usage"
 )
 
 // Store provides the operations needed to record usage and evaluate access.
 type Store interface {
 	tracking.BreakStateStore
 	managedapps.AccessStore
+	WarningSnapshot(childID, appID string, at time.Time) (usage.WarningSnapshot, error)
 }
 
 // Controller processes an ordered stream of session observations.
@@ -21,6 +23,7 @@ type Controller struct {
 	store    Store
 	tracker  *tracking.Tracker
 	lastAt   time.Time
+	warnings WarningTracker
 }
 
 // NewController creates a controller and restores configured break states.
@@ -65,4 +68,49 @@ func (c *Controller) Process(
 		observation.At,
 		state.StartedAt,
 	)
+}
+
+// Decision contains the current access result and an optional advance warning.
+type Decision struct {
+	Access  managedapps.AccessDecision
+	Warning *Warning
+}
+
+// ProcessWithWarning processes the observation and predicts upcoming limits
+// for an allowed, time-limited app.
+func (c *Controller) ProcessWithWarning(observation tracking.Observation) (Decision, error) {
+	access, err := c.Process(observation)
+	result := Decision{Access: access}
+	if err != nil || access != managedapps.AccessAllowed {
+		return result, err
+	}
+
+	assignment, found := c.registry.Match(observation.SID, observation.ExecutablePath)
+	if !found || assignment.Policy == nil {
+		return result, nil
+	}
+
+	snapshot, err := c.store.WarningSnapshot(
+		assignment.ChildID, assignment.AppID, observation.At,
+	)
+	if err != nil {
+		return result, fmt.Errorf("read usage for advance warning: %w", err)
+	}
+
+	stops := PredictStops(
+		snapshot.At,
+		assignment.AppID,
+		*assignment.Policy,
+		snapshot.Used,
+		snapshot.Bonuses,
+		c.tracker.BreakState(assignment.ChildID),
+	)
+	warning, found := c.warnings.Update(WarningTarget{
+		ChildID: assignment.ChildID,
+		AppID:   assignment.AppID,
+	}, snapshot.At, stops)
+	if found {
+		result.Warning = &warning
+	}
+	return result, nil
 }

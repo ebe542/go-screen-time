@@ -222,3 +222,29 @@ func loadSQLiteGrants(tx *sql.Tx, day *usage.Ledger, childID string, start, end 
 	}
 	return rows.Err()
 }
+
+// WarningSnapshot reads the budget and grants from one database transaction.
+func (l *Ledger) WarningSnapshot(
+	childID, appID string,
+	at time.Time,
+) (usage.WarningSnapshot, error) {
+	local := at.In(l.location)
+
+	var snapshot usage.WarningSnapshot
+	err := l.withTx(func(tx *sql.Tx) error {
+		day, err := l.loadDay(tx, childID, local)
+		if err != nil {
+			return err
+		}
+		snapshot = usage.WarningSnapshot{
+			At:      local,
+			Used:    day.BudgetTotals(childID, appID, local),
+			Bonuses: day.BonusesFor(childID, appID, local),
+		}
+		return nil
+	})
+	if err != nil {
+		return usage.WarningSnapshot{}, err
+	}
+	return snapshot, nil
+}

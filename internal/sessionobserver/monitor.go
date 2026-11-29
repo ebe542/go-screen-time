@@ -35,21 +35,26 @@ func NewMonitor(session *SessionTracker, source ForegroundSource) *Monitor {
 	return &Monitor{session: session, source: source}
 }
 
+func (m *Monitor) Handle(event MonitorEvent) (tracking.Observation, bool, error) {
+	observation, _, shouldEmit, err := m.handleWithTarget(event)
+	return observation, shouldEmit, err
+}
+
 // Handle processes one event. A true second result means the observation
 // should be emitted even when a foreground read error is also returned.
-func (m *Monitor) Handle(event MonitorEvent) (tracking.Observation, bool, error) {
+func (m *Monitor) handleWithTarget(event MonitorEvent) (tracking.Observation, WindowTarget, bool, error) {
 	switch event.Kind {
 	case MonitorSessionChanged:
 		if event.Session.SessionID != m.session.id {
-			return tracking.Observation{}, false, nil
+			return tracking.Observation{}, WindowTarget{}, false, nil
 		}
 		m.session.Apply(event.Session)
 	case MonitorStart, MonitorForegroundChanged, MonitorHeartbeat:
 		// These events sample the current session state.
 	default:
-		return tracking.Observation{}, false, nil
+		return tracking.Observation{}, WindowTarget{}, false, nil
 	}
 
-	observation, err := CaptureObservation(m.source, m.session.Snapshot(), event.At)
-	return observation, true, err
+	observation, target, err := CaptureObservationWithTarget(m.source, m.session.Snapshot(), event.At)
+	return observation, target, true, err
 }

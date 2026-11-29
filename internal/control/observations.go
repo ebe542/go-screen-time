@@ -17,7 +17,7 @@ type ObservationConnection struct {
 
 // ObservationProcessor handles trusted observations in order.
 type ObservationProcessor interface {
-	Process(tracking.Observation) (managedapps.AccessDecision, error)
+	ProcessWithWarning(tracking.Observation) (Decision, error)
 }
 
 // ObservationRouter forwards observations from one active helper connection.
@@ -58,19 +58,28 @@ func (r *ObservationRouter) Activate(connection ObservationConnection, at time.T
 	return nil
 }
 
-// Accept checks the connection and observation identity before forwarding.
+// Accept returns the access result for an observation from the active connection.
 func (r *ObservationRouter) Accept(
 	connectionID uint64,
 	observation tracking.Observation,
 ) (managedapps.AccessDecision, error) {
+	decision, err := r.AcceptWithWarning(connectionID, observation)
+	return decision.Access, err
+}
+
+// AcceptWithWarning checks the identity before evaluating access and warnings.
+func (r *ObservationRouter) AcceptWithWarning(
+	connectionID uint64,
+	observation tracking.Observation,
+) (Decision, error) {
 	if connectionID == 0 || connectionID != r.active.ID {
-		return "", nil
+		return Decision{}, nil
 	}
 	if observation.SessionID != r.active.SessionID || observation.SID != r.active.SID {
-		return "", errors.New("observation identity does not match the active connection")
+		return Decision{}, errors.New("observation identity does not match the active connection")
 	}
 
-	return r.processor.Process(observation)
+	return r.processor.ProcessWithWarning(observation)
 }
 
 // Disconnect reports an observation gap for the active connection.
@@ -101,7 +110,7 @@ func (c ObservationConnection) validate() error {
 }
 
 func (r *ObservationRouter) forwardBoundary(at time.Time, state tracking.ObservationState) error {
-	_, err := r.processor.Process(tracking.Observation{
+	_, err := r.processor.ProcessWithWarning(tracking.Observation{
 		At:        at,
 		SessionID: r.active.SessionID,
 		SID:       r.active.SID,

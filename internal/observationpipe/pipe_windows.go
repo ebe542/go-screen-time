@@ -120,20 +120,24 @@ func validatePipeName(name string) error {
 
 // Send writes one complete observation frame.
 func (s *Sender) Send(ctx context.Context, observation tracking.Observation) error {
-	payload, err := json.Marshal(observation)
+	return writeFrame(ctx, s.conn, observation)
+}
+
+func writeFrame(ctx context.Context, conn net.Conn, value any) error {
+	payload, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
 	if len(payload) > maxFrameSize {
-		return errors.New("observation frame is too large")
+		return errors.New("pipe frame is too large")
 	}
 
 	frame := make([]byte, 4+len(payload))
 	binary.LittleEndian.PutUint32(frame[:4], uint32(len(payload)))
 	copy(frame[4:], payload)
 
-	return withPipeDeadline(ctx, s.conn.SetWriteDeadline, func() error {
-		n, err := s.conn.Write(frame)
+	return withPipeDeadline(ctx, conn.SetWriteDeadline, func() error {
+		n, err := conn.Write(frame)
 		if err == nil && n != len(frame) {
 			return io.ErrShortWrite
 		}
@@ -141,27 +145,36 @@ func (s *Sender) Send(ctx context.Context, observation tracking.Observation) err
 	})
 }
 
-// Read returns a complete observation and its Windows-authenticated identity.
-// A read error ends the stream and the caller should close the receiver.
-func (r *Receiver) Read(ctx context.Context) (PeerIdentity, tracking.Observation, error) {
+func readFrame(ctx context.Context, conn net.Conn) ([]byte, error) {
 	var payload []byte
-	err := withPipeDeadline(ctx, r.conn.SetReadDeadline, func() error {
+	err := withPipeDeadline(ctx, conn.SetReadDeadline, func() error {
 		var header [4]byte
-		if _, err := io.ReadFull(r.conn, header[:]); err != nil {
+		if _, err := io.ReadFull(conn, header[:]); err != nil {
 			return err
 		}
+
 		size := binary.LittleEndian.Uint32(header[:])
 		if size == 0 || size > maxFrameSize {
-			return errors.New("invalid observation frame size")
+			return errors.New("invalid pipe frame size")
 		}
 
 		payload = make([]byte, size)
-		_, err := io.ReadFull(r.conn, payload)
+		_, err := io.ReadFull(conn, payload)
 		if errors.Is(err, io.EOF) {
 			return io.ErrUnexpectedEOF
 		}
 		return err
 	})
+	if err != nil {
+		return nil, err
+	}
+	return payload, nil
+}
+
+// Read returns a complete observation and its Windows-authenticated identity.
+// A read error ends the stream and the caller should close the receiver.
+func (r *Receiver) Read(ctx context.Context) (PeerIdentity, tracking.Observation, error) {
+	payload, err := readFrame(ctx, r.conn)
 	if err != nil {
 		return PeerIdentity{}, tracking.Observation{}, err
 	}
@@ -212,8 +225,17 @@ func withPipeDeadline(
 	}()
 
 	err := run()
-	if err != nil && ctx.Err() != nil {
-		return ctx.Err()
+	if err == nil {
+		return nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+
+	var timeout net.Error
+	if !deadline.IsZero() && !time.Now().Before(deadline) &&
+		errors.As(err, &timeout) && timeout.Timeout() {
+		return context.DeadlineExceeded
 	}
 	return err
 }

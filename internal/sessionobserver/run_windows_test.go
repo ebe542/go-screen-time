@@ -26,7 +26,7 @@ func TestReadWindowsSessionInfoForCurrentSession(t *testing.T) {
 	}
 }
 
-func TestRunWindowsMonitorEmitsStartAndLaterObservation(t *testing.T) {
+func TestRunWindowsMonitorWithTargetEmitsStartAndLaterObservation(t *testing.T) {
 	id, sid := interactiveWindowsTestIdentity(t)
 	wantID := strconv.FormatUint(uint64(id), 10)
 
@@ -42,7 +42,7 @@ func TestRunWindowsMonitorEmitsStartAndLaterObservation(t *testing.T) {
 
 	go func() {
 		var got result
-		got.err = RunWindowsMonitor(ctx, func(observation tracking.Observation, _ error) error {
+		got.err = RunWindowsMonitorWithTarget(ctx, func(observation tracking.Observation, _ WindowTarget, _ error) error {
 			if got.first.At.IsZero() {
 				got.first = observation
 				return nil
@@ -59,7 +59,7 @@ func TestRunWindowsMonitorEmitsStartAndLaterObservation(t *testing.T) {
 	select {
 	case got := <-done:
 		if !errors.Is(got.err, context.Canceled) {
-			t.Fatalf("RunWindowsMonitor returned %v, want context.Canceled", got.err)
+			t.Fatalf("RunWindowsMonitorWithTarget returned %v, want context.Canceled", got.err)
 		}
 		if got.first.At.IsZero() || got.later.At.IsZero() {
 			t.Fatalf("missing start or later observation: first=%+v later=%+v", got.first, got.later)
@@ -72,6 +72,43 @@ func TestRunWindowsMonitorEmitsStartAndLaterObservation(t *testing.T) {
 		}
 	case <-time.After(18 * time.Second):
 		t.Fatal("Windows monitor did not finish after its context deadline")
+	}
+}
+
+func TestRunWindowsMonitorEventsClearsTargetOnStartupError(t *testing.T) {
+	const id, sid = "12", "child-sid"
+	session := NewSessionTracker(id, sid)
+	session.Apply(SessionEvent{SessionID: id, Kind: SessionActivated})
+	session.Apply(SessionEvent{SessionID: id, Kind: SessionUnlocked})
+	target := WindowTarget{Handle: 10, PID: 20, ProcessCreatedAt: 30}
+	source := foregroundSourceFunc(func() (ForegroundProcess, error) {
+		return ForegroundProcess{SessionID: id, SID: sid, ExecutablePath: `C:\Apps\game.exe`, Target: target}, nil
+	})
+	events := make(chan MonitorEvent, 2)
+	at := time.Unix(100, 0)
+	events <- MonitorEvent{At: at, Kind: MonitorStart}
+	events <- MonitorEvent{At: at.Add(time.Second), Kind: MonitorHeartbeat}
+	close(events)
+
+	startupErr := errors.New("session query failed")
+	wantTargets := []WindowTarget{{}, target}
+	wantErrors := []error{startupErr, nil}
+	calls := 0
+	err := runWindowsMonitorEvents(context.Background(), NewMonitor(session, source), events, startupErr,
+		func(observation tracking.Observation, gotTarget WindowTarget, err error) error {
+			if calls >= len(wantTargets) {
+				t.Fatalf("unexpected observation at %v", observation.At)
+			}
+			if gotTarget != wantTargets[calls] || !errors.Is(err, wantErrors[calls]) {
+				t.Errorf("delivery %d: target = %+v, error = %v, want %+v and %v",
+					calls, gotTarget, err, wantTargets[calls], wantErrors[calls])
+			}
+			calls++
+			return nil
+		},
+	)
+	if err != nil || calls != len(wantTargets) {
+		t.Errorf("runWindowsMonitorEvents: error = %v, deliveries = %d, want nil and %d", err, calls, len(wantTargets))
 	}
 }
 

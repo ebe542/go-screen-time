@@ -91,7 +91,7 @@ func TestServeBooksWithServiceTimeAndLeavesReconnectGap(t *testing.T) {
 		}
 	}
 
-	send := func(sender *observationpipe.Sender, seconds int, want managedapps.AccessDecision) Report {
+	send := func(sender *observationpipe.Sender, seconds int, want managedapps.AccessDecision) (Report, control.Decision) {
 		t.Helper()
 		at := start.Add(time.Duration(seconds) * time.Second)
 		clock.Store(at.UnixNano())
@@ -106,11 +106,21 @@ func TestServeBooksWithServiceTimeAndLeavesReconnectGap(t *testing.T) {
 		if err := sender.Send(ctx, observation); err != nil {
 			t.Fatalf("send observation: %v", err)
 		}
+		reply, err := sender.ReadDecision(ctx)
+		if err != nil {
+			t.Fatalf("read service reply: %v", err)
+		}
+		if reply.Access != want {
+			t.Errorf("pipe reply = %q, want %q", reply.Access, want)
+		}
+		if want == "" && reply != (control.Decision{}) {
+			t.Errorf("ignored observation returned a nonempty decision: %+v", reply)
+		}
 		report := nextReport()
 		if report.Disconnected || report.Decision != want || !report.Observation.At.Equal(at) {
 			t.Errorf("report = %+v, want decision %q at %v", report, want, at)
 		}
-		return report
+		return report, reply
 	}
 
 	assertUsage := func(want time.Duration) {
@@ -125,8 +135,20 @@ func TestServeBooksWithServiceTimeAndLeavesReconnectGap(t *testing.T) {
 	}
 
 	first := dial()
-	firstReport := send(first, 0, managedapps.AccessAllowed)
-	send(first, 5, managedapps.AccessAllowed)
+	firstReport, firstReply := send(first, 0, managedapps.AccessAllowed)
+	wantWarning := control.Warning{
+		Reason:    control.StopBudget,
+		Remaining: 12 * time.Second,
+		Threshold: 30 * time.Second,
+	}
+	if firstReply.Warning == nil || *firstReply.Warning != wantWarning {
+		t.Errorf("first warning = %+v, want %+v", firstReply.Warning, wantWarning)
+	}
+
+	_, repeatedReply := send(first, 5, managedapps.AccessAllowed)
+	if repeatedReply.Warning != nil {
+		t.Errorf("second observation repeated the warning: %+v", repeatedReply.Warning)
+	}
 	assertUsage(5 * time.Second)
 
 	clock.Store(start.Add(8 * time.Second).UnixNano())
@@ -139,7 +161,7 @@ func TestServeBooksWithServiceTimeAndLeavesReconnectGap(t *testing.T) {
 	}
 
 	second := dial()
-	secondReport := send(second, 10, managedapps.AccessAllowed)
+	secondReport, _ := send(second, 10, managedapps.AccessAllowed)
 	if secondReport.ConnectionID == 0 || secondReport.ConnectionID == firstReport.ConnectionID {
 		t.Errorf("reconnect reused connection ID %d", secondReport.ConnectionID)
 	}
@@ -151,6 +173,12 @@ func TestServeBooksWithServiceTimeAndLeavesReconnectGap(t *testing.T) {
 	send(second, 17, "")
 	send(second, 20, "")
 	assertUsage(12 * time.Second)
+
+	activeSession.Store(sessionID)
+	_, blocked := send(second, 21, managedapps.AccessBlocked)
+	if blocked.Warning != nil {
+		t.Errorf("blocked response contains an advance warning: %+v", blocked.Warning)
+	}
 
 	cancel()
 	select {
@@ -199,6 +227,7 @@ func testServiceRegistry(t *testing.T, sid, executable string) *managedapps.Regi
 					WeekdayWindows: []policy.UsageWindow{window},
 				},
 				SharedBudget: policy.DailyBudget{WeekdayLimit: time.Hour},
+				AppLimit:     &policy.AppDailyLimit{Limit: 12 * time.Second},
 			},
 		}},
 	}})

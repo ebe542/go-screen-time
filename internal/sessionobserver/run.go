@@ -14,6 +14,19 @@ func RunMonitor(
 	events <-chan MonitorEvent,
 	emit func(tracking.Observation, error) error,
 ) error {
+	return RunMonitorWithTarget(ctx, monitor, events,
+		func(observation tracking.Observation, _ WindowTarget, err error) error {
+			return emit(observation, err)
+		},
+	)
+}
+
+func RunMonitorWithTarget(
+	ctx context.Context,
+	monitor *Monitor,
+	events <-chan MonitorEvent,
+	emit func(tracking.Observation, WindowTarget, error) error,
+) error {
 	for {
 		select {
 		case <-ctx.Done():
@@ -26,9 +39,9 @@ func RunMonitor(
 				return nil
 			}
 
-			observation, shouldEmit, readErr := monitor.Handle(event)
+			observation, target, shouldEmit, readErr := monitor.handleWithTarget(event)
 			if shouldEmit {
-				if err := emit(observation, readErr); err != nil {
+				if err := emit(observation, target, readErr); err != nil {
 					return err
 				}
 			}

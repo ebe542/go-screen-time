@@ -59,8 +59,9 @@ func run() error {
 	}
 
 	output := json.NewEncoder(os.Stdout)
-	err := sessionobserver.RunWindowsMonitor(ctx, func(
+	err := sessionobserver.RunWindowsMonitorWithTarget(ctx, func(
 		observation tracking.Observation,
+		_ sessionobserver.WindowTarget,
 		readErr error,
 	) error {
 		if readErr != nil {
@@ -68,9 +69,25 @@ func run() error {
 		}
 
 		if sender != nil {
-			sendCtx, cancelSend := context.WithTimeout(ctx, 5*time.Second)
-			defer cancelSend()
-			return sender.Send(sendCtx, observation)
+			exchangeCtx, cancelExchange := context.WithTimeout(ctx, 5*time.Second)
+			defer cancelExchange()
+
+			if err := sender.Send(exchangeCtx, observation); err != nil {
+				return err
+			}
+			decision, err := sender.ReadDecision(exchangeCtx)
+			if err != nil {
+				return err
+			}
+			if decision.Warning != nil {
+				if err := verifyServiceServer(sender.ServerPID, queryServiceStatus); err != nil {
+					log.Printf("skip warning from unverified pipe server: %v", err)
+					return nil
+				}
+				log.Printf("advance warning: %s in %s",
+					decision.Warning.Reason, decision.Warning.Remaining)
+			}
+			return nil
 		}
 
 		line := struct {

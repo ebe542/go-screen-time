@@ -13,6 +13,24 @@ import (
 var impersonatePipeClient = windows.NewLazySystemDLL("advapi32.dll").
 	NewProc("ImpersonateNamedPipeClient")
 
+var getNamedPipeServerProcessID = windows.NewLazySystemDLL("kernel32.dll").
+	NewProc("GetNamedPipeServerProcessId")
+
+// ServerPID returns the Windows process ID of the connected pipe server.
+func (s *Sender) ServerPID() (uint32, error) {
+	conn, ok := s.conn.(interface{ Fd() uintptr })
+	if !ok {
+		return 0, errors.New("pipe handle unavailable")
+	}
+
+	var pid uint32
+	okResult, _, err := getNamedPipeServerProcessID.Call(conn.Fd(), uintptr(unsafe.Pointer(&pid)))
+	if okResult == 0 {
+		return 0, err
+	}
+	return pid, nil
+}
+
 func readPipePeer(handle windows.Handle) (PeerIdentity, error) {
 	type result struct {
 		peer PeerIdentity

@@ -194,8 +194,12 @@ func (l *Ledger) ForEachDaySegment(
 	}
 }
 
-// NextMidnight returns the next midnight in the policy time zone.
+// NextMidnight returns the next midnight in the ledger's policy time zone.
 func (l *Ledger) NextMidnight(at time.Time) time.Time {
-	year, month, day := at.In(l.location).Date()
-	return time.Date(year, month, day+1, 0, 0, 0, 0, l.location)
+	return nextPolicyMidnight(at.In(l.location))
+}
+
+func nextPolicyMidnight(at time.Time) time.Time {
+	year, month, day := at.Date()
+	return time.Date(year, month, day+1, 0, 0, 0, 0, at.Location())
 }

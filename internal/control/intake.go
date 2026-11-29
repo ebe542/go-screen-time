@@ -86,3 +86,11 @@ func (i *ObservationIntake) Disconnect(connectionID uint64, at time.Time) error 
 	}
 	return nil
 }
+
+// AcceptWithWarning returns the full decision for the active helper.
+func (i *ObservationIntake) AcceptWithWarning(
+	connectionID uint64,
+	observation tracking.Observation,
+) (Decision, error) {
+	return i.router.AcceptWithWarning(connectionID, observation)
+}

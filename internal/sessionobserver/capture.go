@@ -28,6 +28,7 @@ type ForegroundProcess struct {
 	SessionID      string
 	SID            string
 	ExecutablePath string
+	Target         WindowTarget
 }
 
 // ForegroundSource reads the current foreground process.
@@ -37,12 +38,21 @@ type ForegroundSource interface {
 }
 
 // CaptureObservation converts a session snapshot into a tracking observation.
-// A source error is returned alongside an unavailable observation.
 func CaptureObservation(
 	source ForegroundSource,
 	session SessionSnapshot,
 	at time.Time,
 ) (tracking.Observation, error) {
+	observation, _, err := CaptureObservationWithTarget(source, session, at)
+	return observation, err
+}
+
+// CaptureObservationWithTarget returns an observation and its local window target.
+func CaptureObservationWithTarget(
+	source ForegroundSource,
+	session SessionSnapshot,
+	at time.Time,
+) (tracking.Observation, WindowTarget, error) {
 	observation := tracking.Observation{
 		At:        at,
 		SessionID: session.ID,
@@ -53,26 +63,31 @@ func CaptureObservation(
 	switch session.State {
 	case SessionInactive:
 		observation.State = tracking.ObservationInactive
-		return observation, nil
+		return observation, WindowTarget{}, nil
 	case SessionActive:
 		if session.ID == "" || session.SID == "" {
-			return observation, nil
+			return observation, WindowTarget{}, nil
 		}
 	default:
-		return observation, nil
+		return observation, WindowTarget{}, nil
 	}
 
 	process, err := source.ForegroundProcess()
 	if err != nil {
-		return observation, err
+		return observation, WindowTarget{}, err
 	}
 	if process.SessionID != session.ID ||
 		process.SID != session.SID ||
 		process.ExecutablePath == "" {
-		return observation, nil
+		return observation, WindowTarget{}, nil
 	}
 
 	observation.State = tracking.ObservationForeground
 	observation.ExecutablePath = process.ExecutablePath
-	return observation, nil
+
+	target := process.Target
+	if !target.Matches(target) {
+		target = WindowTarget{}
+	}
+	return observation, target, nil
 }

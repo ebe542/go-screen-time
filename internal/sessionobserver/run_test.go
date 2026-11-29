@@ -83,6 +83,73 @@ func TestRunMonitorForwardsObservationsAndReadErrorsInOrder(t *testing.T) {
 	}
 }
 
+func TestRunMonitorWithTargetForwardsEachObservationsTarget(t *testing.T) {
+	const id, sid, path = "12", "child-sid", `C:\Games\game.exe`
+	session := NewSessionTracker(id, sid)
+	session.Apply(SessionEvent{SessionID: id, Kind: SessionActivated})
+	session.Apply(SessionEvent{SessionID: id, Kind: SessionUnlocked})
+
+	first := WindowTarget{Handle: 10, PID: 20, ProcessCreatedAt: 30}
+	second := WindowTarget{Handle: 11, PID: 20, ProcessCreatedAt: 30}
+	readErr := errors.New("foreground read failed")
+	reads := 0
+	source := foregroundSourceFunc(func() (ForegroundProcess, error) {
+		reads++
+		target := first
+		switch reads {
+		case 2:
+			target = second
+		case 3:
+			return ForegroundProcess{}, readErr
+		}
+		return ForegroundProcess{SessionID: id, SID: sid, ExecutablePath: path, Target: target}, nil
+	})
+
+	at := time.Unix(100, 0)
+	events := make(chan MonitorEvent, 5)
+	events <- MonitorEvent{At: at, Kind: MonitorStart}
+	events <- MonitorEvent{At: at.Add(time.Second), Kind: MonitorForegroundChanged}
+	events <- MonitorEvent{At: at.Add(2 * time.Second), Kind: MonitorHeartbeat}
+	events <- MonitorEvent{At: at.Add(3 * time.Second), Kind: MonitorHeartbeat}
+	events <- MonitorEvent{
+		At: at.Add(4 * time.Second), Kind: MonitorSessionChanged,
+		Session: SessionEvent{SessionID: id, Kind: SessionLocked},
+	}
+	close(events)
+
+	want := []struct {
+		state  tracking.ObservationState
+		target WindowTarget
+		err    error
+	}{
+		{state: tracking.ObservationForeground, target: first},
+		{state: tracking.ObservationForeground, target: second},
+		{state: tracking.ObservationUnavailable, err: readErr},
+		{state: tracking.ObservationForeground, target: first},
+		{state: tracking.ObservationInactive},
+	}
+	delivered := 0
+	err := RunMonitorWithTarget(context.Background(), NewMonitor(session, source), events,
+		func(observation tracking.Observation, target WindowTarget, err error) error {
+			if delivered >= len(want) {
+				t.Fatalf("unexpected observation at %v", observation.At)
+			}
+			expected := want[delivered]
+			if observation.At != at.Add(time.Duration(delivered)*time.Second) ||
+				observation.State != expected.state || target != expected.target || !errors.Is(err, expected.err) {
+				t.Errorf("delivery %d: observation = %+v, target = %+v, error = %v, want %+v",
+					delivered, observation, target, err, expected)
+			}
+			delivered++
+			return nil
+		},
+	)
+	if err != nil || delivered != len(want) || reads != 4 {
+		t.Errorf("RunMonitorWithTarget: error = %v, deliveries = %d, reads = %d, want nil, %d, 4",
+			err, delivered, reads, len(want))
+	}
+}
+
 func TestRunMonitorStopsAfterDeliveryError(t *testing.T) {
 	at := time.Date(2026, time.November, 27, 15, 0, 0, 0, time.UTC)
 	events := make(chan MonitorEvent, 2)

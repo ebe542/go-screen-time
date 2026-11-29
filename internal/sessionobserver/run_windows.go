@@ -97,7 +97,7 @@ func readWindowsSessionInfo(sessionID uint32) ([]byte, error) {
 		return nil, fmt.Errorf("query Windows session %d: %w", sessionID, callErr)
 	}
 	if buffer == nil {
-		return nil, errors.New("Windows returned no session information")
+		return nil, errors.New("windows returned no session information")
 	}
 	defer windows.WTSFreeMemory(uintptr(unsafe.Pointer(buffer)))
 
@@ -132,6 +132,18 @@ func registerMonitorWindowClass() (registeredWindowClass, error) {
 func RunWindowsMonitor(
 	ctx context.Context,
 	emit func(tracking.Observation, error) error,
+) error {
+	return RunWindowsMonitorWithTarget(ctx,
+		func(observation tracking.Observation, _ WindowTarget, readErr error) error {
+			return emit(observation, readErr)
+		},
+	)
+}
+
+// RunWindowsMonitorWithTarget observes the current session and emits local window targets.
+func RunWindowsMonitorWithTarget(
+	ctx context.Context,
+	emit func(tracking.Observation, WindowTarget, error) error,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -214,16 +226,7 @@ func RunWindowsMonitor(
 	done := make(chan error, 1)
 	go func() {
 		monitor := NewMonitor(session, WindowsForegroundSource{})
-		first := true
-		done <- RunMonitor(runCtx, monitor, route.events,
-			func(observation tracking.Observation, readErr error) error {
-				if first {
-					first = false
-					readErr = errors.Join(startupErr, readErr)
-				}
-				return emit(observation, readErr)
-			},
-		)
+		done <- runWindowsMonitorEvents(runCtx, monitor, route.events, startupErr, emit)
 		cancel()
 	}()
 
@@ -234,6 +237,28 @@ func RunWindowsMonitor(
 		return pumpErr
 	}
 	return monitorErr
+}
+
+func runWindowsMonitorEvents(
+	ctx context.Context,
+	monitor *Monitor,
+	events <-chan MonitorEvent,
+	startupErr error,
+	emit func(tracking.Observation, WindowTarget, error) error,
+) error {
+	first := true
+	return RunMonitorWithTarget(ctx, monitor, events,
+		func(observation tracking.Observation, target WindowTarget, readErr error) error {
+			if first {
+				first = false
+				readErr = errors.Join(startupErr, readErr)
+			}
+			if readErr != nil {
+				target = WindowTarget{}
+			}
+			return emit(observation, target, readErr)
+		},
+	)
 }
 
 func runWindowsMessageLoop(ctx context.Context) error {
