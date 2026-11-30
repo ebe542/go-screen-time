@@ -41,17 +41,13 @@ Run the additional race detector when the local toolchain supports it:
 go run ./cmd/projectctl check --race
 ```
 
-Validate the GitHub Actions workflow and reproduce its project checks locally:
+Validate the GitHub Actions workflow and run its project checks locally on Windows.
 
 ```console
 go run ./cmd/projectctl quality-gate
 ```
 
-Run the complete `verify` job locally with `act` and Docker:
-
-```console
-go run ./cmd/projectctl quality-gate --act
-```
+GitHub Actions runs the quality gate on a Windows runner. Use the local command above for the same project checks on a Windows development machine with a race-capable Go toolchain.
 
 ## License
 

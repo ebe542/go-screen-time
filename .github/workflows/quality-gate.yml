@@ -18,7 +18,7 @@ concurrency:
 jobs:
   verify:
     name: Verify project
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     timeout-minutes: 10
 
     steps:
@@ -32,4 +32,6 @@ jobs:
           cache: true
 
       - name: Run quality gate
+        env:
+          CGO_ENABLED: '1'
         run: go run ./cmd/projectctl check --race
