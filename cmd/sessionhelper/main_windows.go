@@ -61,7 +61,7 @@ func run() error {
 	output := json.NewEncoder(os.Stdout)
 	err := sessionobserver.RunWindowsMonitorWithTarget(ctx, func(
 		observation tracking.Observation,
-		_ sessionobserver.WindowTarget,
+		target sessionobserver.WindowTarget,
 		readErr error,
 	) error {
 		if readErr != nil {
@@ -79,13 +79,32 @@ func run() error {
 			if err != nil {
 				return err
 			}
-			if decision.Warning != nil {
-				if err := verifyServiceServer(sender.ServerPID, queryServiceStatus); err != nil {
-					log.Printf("skip warning from unverified pipe server: %v", err)
-					return nil
-				}
-				log.Printf("advance warning: %s in %s",
-					decision.Warning.Reason, decision.Warning.Remaining)
+			if err := closeBlockedWindow(
+				decision.Access,
+				target,
+				func() error {
+					return verifyServiceServer(sender.ServerPID, queryServiceStatus)
+				},
+				func() (sessionobserver.WindowTarget, error) {
+					current, err := (sessionobserver.WindowsForegroundSource{}).ForegroundProcess()
+					return current.Target, err
+				},
+				sessionobserver.RequestWindowClose,
+			); err != nil {
+				log.Printf("request close for blocked window: %v", err)
+			}
+			if err := notifyAdvanceWarning(
+				decision.Warning,
+				observation.ExecutablePath,
+				func() error {
+					return verifyServiceServer(sender.ServerPID, queryServiceStatus)
+				},
+				func(appName string, remaining time.Duration) error {
+					log.Printf("advance warning: %s in %s", decision.Warning.Reason, remaining)
+					return showWarningToast(ctx, appName, remaining)
+				},
+			); err != nil {
+				log.Printf("advance warning notification: %v", err)
 			}
 			return nil
 		}

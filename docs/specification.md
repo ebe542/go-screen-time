@@ -197,7 +197,18 @@ Get-Service -Name GoScreenTime
 
 Expect `Running`. Connect the helper from Git Bash under the test account and leave the time-limited app in the foreground for at least 70 seconds. Stop the helper, then use `Stop-Service -Name GoScreenTime` and verify `Stopped` with `Get-Service`. Restart the service to check that it returns to `Running`.
 
-To inspect the persisted decision in the same local day, stop the registered service again and run `& $exe -config $config -db $db` from the elevated PowerShell. Reconnect the helper and bring the media app to the foreground. Expect `blocked` on its first observation. The developer reported that the media app remained blocked after the limit was reached. Actual app closure and launch prevention remain planned.
+To inspect the persisted decision in the same local day, stop the registered service again and run `& $exe -config $config -db $db` from the elevated PowerShell. Reconnect the helper and bring the media app to the foreground. Expect `blocked` on its first observation. Use the registered service for the warning and close test below.
+
+### Windows warning and close smoke test
+
+Use the registered `GoScreenTime` service and run the current helper under the test account. Set up a Start menu shortcut for the helper in that account with the `GoScreenTime.SessionHelper` AppUserModelID. Windows PowerShell 5.1 is required for toast delivery. See [Microsoft's shortcut setup instructions](https://learn.microsoft.com/en-us/windows/win32/shell/enable-desktop-toast-with-appusermodelid).
+
+1. Configure a disposable desktop application with a one-minute app limit and all-day windows. Use a fresh app ID or a fresh test database, leave time in the shared daily budget, and omit the optional break rule. Restart the service after editing the profile.
+2. Connect the helper to the registered service and keep the test app in the foreground. Expect a Windows toast with the executable name and remaining time. If the banner is absent, check the notification center with `Win+N` and look for `advance warning notification` in the helper output.
+3. Keep the app in the foreground until the limit is reached. Expect the app to close normally or show its usual save prompt in response to `WM_CLOSE`.
+4. Launch the same app again and bring it to the foreground. Expect another close request while the limit remains exhausted. The helper enforces the limit on the observed foreground window. Launch-time prevention remains planned.
+
+The developer confirmed visible warnings, normal closure, and continued enforcement after reopening a desktop test application on Windows. Toast visibility and closure in full-screen games remain to be verified.
 
 ## Parent menu and usage history
 
