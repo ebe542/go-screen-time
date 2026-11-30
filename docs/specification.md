@@ -210,6 +210,14 @@ Use the registered `GoScreenTime` service and run the current helper under the t
 
 The developer confirmed visible warnings, normal closure, and continued enforcement after reopening a desktop test application on Windows. Toast visibility and closure in full-screen games remain to be verified.
 
+### AppLocker launch-control investigation
+
+On 2026-11-30, an AppLocker audit under a local standard account confirmed that allowlisted executables produced event `8002` and an unlisted test executable produced `8003`. LibreOffice Writer started both `soffice.exe` and `soffice.bin`. The session helper produced `8002` from its protected installation path under `Program Files`. The earlier shared path granted modify access to authenticated users and was removed from the test allowlist.
+
+The enforcement trial produced event `8004` for Windows desktop processes `dwm.exe` and `fontdrvhost.exe`. The developer reported a black screen during sign-out. The trial ended after restoring the original policy, verifying zero local and effective AppLocker rules, and returning the Application Identity service to `Stopped` with manual startup. Session transitions after rollback remain unverified.
+
+Launch-time enforcement remains experimental. Any further enforcement trial should use a disposable Windows VM with a snapshot and validate sign-in, sign-out, session switching, and required Windows process identities before evaluating the application allowlist.
+
 ## Parent menu and usage history
 
 Grant parent access only to designated Windows accounts and require the parent password before exposing administrative operations. Store a salted password verifier, rate-limit attempts and expire inactive sessions. Authenticate administrative requests at the service boundary. Enrollment and recovery require a Windows administrator.

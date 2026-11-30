@@ -248,3 +248,81 @@ func (l *Ledger) WarningSnapshot(
 	}
 	return snapshot, nil
 }
+
+// DailyUsage returns recorded app usage for the child's local policy day.
+func (l *Ledger) DailyUsage(childID string, at time.Time) (usage.DailyUsage, error) {
+	localDay := at.In(l.location).Format(time.DateOnly)
+	rows, err := l.db.Query(`
+		SELECT app_id, actual
+		FROM daily_usage
+		WHERE child_id = ? AND local_day = ?
+		ORDER BY app_id
+	`, childID, localDay)
+	if err != nil {
+		return usage.DailyUsage{}, fmt.Errorf("query daily usage: %w", err)
+	}
+	defer rows.Close()
+
+	var result usage.DailyUsage
+	for rows.Next() {
+		var app usage.AppDailyUsage
+		var actual int64
+		if err := rows.Scan(&app.AppID, &actual); err != nil {
+			return usage.DailyUsage{}, fmt.Errorf("read app daily usage: %w", err)
+		}
+		app.Actual = time.Duration(actual)
+		result.Apps = append(result.Apps, app)
+		result.Actual += app.Actual
+	}
+	if err := rows.Err(); err != nil {
+		return usage.DailyUsage{}, fmt.Errorf("read daily usage: %w", err)
+	}
+	return result, nil
+}
+
+// WeeklyUsage returns seven local calendar days starting with the day of from.
+func (l *Ledger) WeeklyUsage(childID string, from time.Time) ([]usage.DatedDailyUsage, error) {
+	local := from.In(l.location)
+	first := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, l.location)
+
+	const days = 7
+	result := make([]usage.DatedDailyUsage, days)
+	indexByDate := make(map[string]int, days)
+	for i := range result {
+		date := first.AddDate(0, 0, i).Format(time.DateOnly)
+		result[i].Date = date
+		indexByDate[date] = i
+	}
+
+	end := first.AddDate(0, 0, days).Format(time.DateOnly)
+	rows, err := l.db.Query(`
+		SELECT local_day, app_id, actual
+		FROM daily_usage
+		WHERE child_id = ? AND local_day >= ? AND local_day < ?
+		ORDER BY local_day, app_id
+	`, childID, result[0].Date, end)
+	if err != nil {
+		return nil, fmt.Errorf("query weekly usage: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var date string
+		var app usage.AppDailyUsage
+		var actual int64
+		if err := rows.Scan(&date, &app.AppID, &actual); err != nil {
+			return nil, fmt.Errorf("read weekly usage: %w", err)
+		}
+		index, ok := indexByDate[date]
+		if !ok {
+			return nil, fmt.Errorf("unexpected local day in weekly usage: %q", date)
+		}
+		app.Actual = time.Duration(actual)
+		result[index].Apps = append(result[index].Apps, app)
+		result[index].Actual += app.Actual
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read weekly usage: %w", err)
+	}
+	return result, nil
+}
