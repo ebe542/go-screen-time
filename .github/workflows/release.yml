@@ -21,7 +21,46 @@ concurrency:
 
 jobs:
   verify:
-    name: Verify and build release
+    name: Verify release on Windows
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check out release tooling
+        uses: actions/checkout@v7
+
+      - name: Set up tooling Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build release tooling
+        run: go build -o "$env:RUNNER_TEMP/projectctl.exe" ./cmd/projectctl
+
+      - name: Check out release source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          path: release-source
+
+      - name: Set up release Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: release-source/go.mod
+          cache: true
+
+      - name: Run quality gate
+        working-directory: release-source
+        env:
+          CGO_ENABLED: '1'
+        run: '& "$env:RUNNER_TEMP/projectctl.exe" check --race'
+
+  build:
+    name: Build release assets
+    needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -61,10 +100,6 @@ jobs:
           "$RUNNER_TEMP/projectctl" release validate
           --version "$RELEASE_TAG"
 
-      - name: Run quality gate
-        working-directory: release-source
-        run: '"$RUNNER_TEMP/projectctl" check --race'
-
       - name: Build release archives
         working-directory: release-source
         run: >-
@@ -90,7 +125,7 @@ jobs:
 
   publish:
     name: Publish GitHub release
-    needs: verify
+    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
