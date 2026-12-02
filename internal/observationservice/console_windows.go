@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -12,14 +13,26 @@ import (
 	"github.com/ebe542/go-screen-time/internal/control"
 	"github.com/ebe542/go-screen-time/internal/observationpipe"
 	"github.com/ebe542/go-screen-time/internal/storage/sqlite"
+	"github.com/ebe542/go-screen-time/internal/usage"
 )
 
 const maximumObservationGap = 15 * time.Second
 
-// RunWithReadiness starts observation processing and reports when the pipe is open.
+// RunWithReadiness starts the configured pipes and reports when they are open.
 func RunWithReadiness(
 	ctx context.Context,
 	configPath, dbPath, pipeName string,
+	location *time.Location,
+	report func(Report),
+	ready func(),
+) error {
+	return RunWithParentPipe(ctx, configPath, dbPath, pipeName, pipeName+"-parent",
+		location, report, ready)
+}
+
+func RunWithParentPipe(
+	ctx context.Context,
+	configPath, dbPath, pipeName, parentPipeName string,
 	location *time.Location,
 	report func(Report),
 	ready func(),
@@ -28,7 +41,7 @@ func RunWithReadiness(
 	if err != nil {
 		return fmt.Errorf("open child profiles: %w", err)
 	}
-	registry, loadErr := LoadRegistry(config)
+	registry, parentLogin, loadErr := LoadServiceConfig(config)
 	closeErr := config.Close()
 	if loadErr != nil {
 		return fmt.Errorf("load child profiles: %w", loadErr)
@@ -56,11 +69,37 @@ func RunWithReadiness(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	var parentListener *observationpipe.Listener
+	if parentLogin != nil {
+		parentListener, err = observationpipe.Listen(parentPipeName)
+		if err != nil {
+			return fmt.Errorf("listen for parent connections: %w", err)
+		}
+		defer parentListener.Close()
+	}
 	if ready != nil {
 		ready()
 	}
-	return Serve(ctx, listener, control.NewObservationIntake(controller),
-		activeConsoleSession, time.Now, report)
+	intake := control.NewObservationIntake(controller)
+	if parentListener == nil {
+		return Serve(ctx, listener, intake, activeConsoleSession, time.Now, report)
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	done := make(chan error, 2)
+	go func() {
+		done <- Serve(runCtx, listener, intake, activeConsoleSession, time.Now, report)
+	}()
+	go func() {
+		done <- serveParentPipe(runCtx, parentListener, parentLogin, store.DailyUsage)
+	}()
+
+	err = <-done
+	cancel()
+	<-done
+	return err
 }
 
 // RunConsole loads the child profiles and starts the local observation service.
@@ -79,4 +118,46 @@ func activeConsoleSession() (string, error) {
 		return "", nil
 	}
 	return strconv.FormatUint(uint64(sessionID), 10), nil
+}
+
+func serveParentPipe(
+	ctx context.Context,
+	listener *observationpipe.Listener,
+	login *control.ParentLogin,
+	readDaily func(string, time.Time) (usage.DailyUsage, error),
+) error {
+	runCtx, cancel := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	defer func() {
+		cancel()
+		workers.Wait()
+	}()
+
+	const maxConnections = 8
+	slots := make(chan struct{}, maxConnections)
+	for {
+		select {
+		case slots <- struct{}{}:
+		case <-runCtx.Done():
+			return runCtx.Err()
+		}
+
+		receiver, err := listener.Accept(runCtx)
+		if err != nil {
+			<-slots
+			if runCtx.Err() != nil {
+				return runCtx.Err()
+			}
+			return fmt.Errorf("accept parent connection: %w", err)
+		}
+
+		workers.Go(func() {
+			defer func() { <-slots }()
+			defer receiver.Close()
+
+			sessionCtx, endSession := context.WithTimeout(runCtx, 5*time.Minute)
+			defer endSession()
+			_ = receiver.ServeParent(sessionCtx, login, readDaily, time.Now)
+		})
+	}
 }

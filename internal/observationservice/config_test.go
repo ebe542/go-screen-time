@@ -1,12 +1,80 @@
 package observationservice
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/ebe542/go-screen-time/internal/control"
 	"github.com/ebe542/go-screen-time/internal/policy"
 )
+
+func TestLoadServiceConfigParentAccess(t *testing.T) {
+	const parentSID = "S-1-5-21-100-200-300-1002"
+	const password = "test parent password"
+	verifier, err := control.HashParentPassword(password)
+	if err != nil {
+		t.Fatalf("hash test password: %v", err)
+	}
+	for _, tt := range []struct {
+		name    string
+		parents map[string]any
+		wantErr bool
+	}{
+		{name: "omitted"},
+		{name: "configured", parents: map[string]any{"allowed_sids": []string{parentSID}, "password_verifier": verifier}},
+		{name: "missing accounts", parents: map[string]any{"password_verifier": verifier}, wantErr: true},
+		{name: "blank account", parents: map[string]any{"allowed_sids": []string{" "}, "password_verifier": verifier}, wantErr: true},
+		{name: "missing verifier", parents: map[string]any{"allowed_sids": []string{parentSID}}, wantErr: true},
+		{name: "invalid verifier", parents: map[string]any{"allowed_sids": []string{parentSID}, "password_verifier": "invalid"}, wantErr: true},
+		{name: "child account is also a parent", parents: map[string]any{"allowed_sids": []string{configTestSID}, "password_verifier": verifier}, wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var document map[string]any
+			if err := json.Unmarshal([]byte(validProfileJSON), &document); err != nil {
+				t.Fatalf("decode test config: %v", err)
+			}
+			if tt.parents != nil {
+				document["parents"] = tt.parents
+			}
+			encoded, err := json.Marshal(document)
+			if err != nil {
+				t.Fatalf("encode test config: %v", err)
+			}
+
+			registry, login, err := LoadServiceConfig(strings.NewReader(string(encoded)))
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("accepted invalid parent settings")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("load service config: %v", err)
+			}
+			if registry == nil {
+				t.Fatal("service config did not return a child registry")
+			}
+			if _, ok := registry.Match(configTestSID, configTestWriter); !ok {
+				t.Fatal("child allowlist was lost")
+			}
+			if tt.parents == nil {
+				if login != nil {
+					t.Fatal("parent login enabled without configuration")
+				}
+				return
+			}
+			at := time.Unix(100, 0).UTC()
+			if login == nil || !login.Authenticate(parentSID, password, at) {
+				t.Fatal("configured parent could not authenticate")
+			}
+			if login.Authenticate(configTestSID, password, at) {
+				t.Fatal("child account obtained parent access")
+			}
+		})
+	}
+}
 
 const (
 	configTestSID    = "S-1-5-21-100-200-300-1001"

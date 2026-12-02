@@ -41,30 +41,42 @@ func HashParentPassword(password string) (string, error) {
 	return parentPasswordPrefix() + encoding.EncodeToString(salt) + "$" + encoding.EncodeToString(hash), nil
 }
 
-// VerifyParentPassword checks a password against a supported Argon2id verifier.
-func VerifyParentPassword(encoded, password string) bool {
+// NewParentPasswordVerifier validates an encoded verifier and returns a password check.
+func NewParentPasswordVerifier(encoded string) (func(string) bool, error) {
+	invalid := errors.New("invalid parent password verifier")
 	fields, ok := strings.CutPrefix(encoded, parentPasswordPrefix())
-	if !ok || password == "" {
-		return false
+	if !ok {
+		return nil, invalid
 	}
 
 	encodedSalt, encodedHash, ok := strings.Cut(fields, "$")
 	encoding := base64.RawStdEncoding.Strict()
 	if !ok || len(encodedSalt) != encoding.EncodedLen(parentPasswordSaltSize) ||
 		len(encodedHash) != encoding.EncodedLen(parentPasswordHashSize) {
-		return false
+		return nil, invalid
 	}
 
 	salt, err := encoding.DecodeString(encodedSalt)
 	if err != nil || len(salt) != parentPasswordSaltSize {
-		return false
+		return nil, invalid
 	}
 	expected, err := encoding.DecodeString(encodedHash)
 	if err != nil || len(expected) != parentPasswordHashSize {
-		return false
+		return nil, invalid
 	}
 
-	actual := argon2.IDKey([]byte(password), salt,
-		parentPasswordIterations, parentPasswordMemory, parentPasswordParallelism, parentPasswordHashSize)
-	return subtle.ConstantTimeCompare(actual, expected) == 1
+	return func(password string) bool {
+		if password == "" {
+			return false
+		}
+		actual := argon2.IDKey([]byte(password), salt,
+			parentPasswordIterations, parentPasswordMemory, parentPasswordParallelism, parentPasswordHashSize)
+		return subtle.ConstantTimeCompare(actual, expected) == 1
+	}, nil
+}
+
+// VerifyParentPassword checks a password against a supported Argon2id verifier.
+func VerifyParentPassword(encoded, password string) bool {
+	verify, err := NewParentPasswordVerifier(encoded)
+	return err == nil && verify(password)
 }
