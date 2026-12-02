@@ -1,0 +1,173 @@
+package observationpipe
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"time"
+
+	"golang.org/x/sys/windows"
+
+	"github.com/ebe542/go-screen-time/internal/control"
+	"github.com/ebe542/go-screen-time/internal/usage"
+)
+
+type parentRequest struct {
+	Action   string    `json:"action"`
+	Password string    `json:"password,omitempty"`
+	ChildID  string    `json:"child_id,omitempty"`
+	Day      time.Time `json:"day,omitempty"`
+}
+
+type parentResponse struct {
+	Status string            `json:"status"`
+	Usage  *usage.DailyUsage `json:"usage,omitempty"`
+}
+
+type parentClient struct {
+	conn         net.Conn
+	verifyServer func() error
+}
+
+func newParentClient(conn net.Conn, verifyServer func() error) *parentClient {
+	return &parentClient{conn: conn, verifyServer: verifyServer}
+}
+
+func (c *parentClient) Login(ctx context.Context, password string) error {
+	response, err := c.exchange(ctx, parentRequest{Action: "login", Password: password})
+	if err != nil {
+		return err
+	}
+	if response.Status != "ok" {
+		return errors.New("parent login failed")
+	}
+	return nil
+}
+
+func (c *parentClient) DailyUsage(
+	ctx context.Context,
+	childID string,
+	day time.Time,
+) (usage.DailyUsage, error) {
+	response, err := c.exchange(ctx, parentRequest{
+		Action: "daily_usage", ChildID: childID, Day: day,
+	})
+	if err != nil {
+		return usage.DailyUsage{}, err
+	}
+	if response.Status == "login_required" {
+		return usage.DailyUsage{}, control.ErrParentLoginRequired
+	}
+	if response.Status != "ok" || response.Usage == nil {
+		return usage.DailyUsage{}, errors.New("parent usage request failed")
+	}
+	return *response.Usage, nil
+}
+
+func (c *parentClient) exchange(ctx context.Context, request parentRequest) (parentResponse, error) {
+	if c.verifyServer == nil {
+		return parentResponse{}, errors.New("parent pipe server verifier required")
+	}
+	if err := c.verifyServer(); err != nil {
+		return parentResponse{}, err
+	}
+	if err := writeFrame(ctx, c.conn, request); err != nil {
+		return parentResponse{}, err
+	}
+	payload, err := readFrame(ctx, c.conn)
+	if err != nil {
+		return parentResponse{}, err
+	}
+
+	var response parentResponse
+	if err := json.Unmarshal(payload, &response); err != nil {
+		return parentResponse{}, errors.New("invalid parent response")
+	}
+	return response, nil
+}
+
+func serveParentConnection(
+	ctx context.Context,
+	conn net.Conn,
+	session *control.ParentSession,
+	now func() time.Time,
+) error {
+	return serveParentRequests(ctx, conn, func() (*control.ParentSession, error) {
+		return session, nil
+	}, now)
+}
+
+// ServeParent handles requests from the Windows account connected to this pipe.
+func (r *Receiver) ServeParent(
+	ctx context.Context,
+	login *control.ParentLogin,
+	readDaily func(string, time.Time) (usage.DailyUsage, error),
+	now func() time.Time,
+) error {
+	handle, ok := r.conn.(interface{ Fd() uintptr })
+	if !ok {
+		return errors.New("parent pipe handle unavailable")
+	}
+
+	return serveParentRequests(ctx, r.conn, func() (*control.ParentSession, error) {
+		peer, err := readPipePeer(windows.Handle(handle.Fd()))
+		if err != nil {
+			return nil, err
+		}
+		return control.NewParentSession(peer.SID, login, readDaily), nil
+	}, now)
+}
+
+func serveParentRequests(
+	ctx context.Context,
+	conn net.Conn,
+	openSession func() (*control.ParentSession, error),
+	now func() time.Time,
+) error {
+	var session *control.ParentSession
+	for {
+		payload, err := readFrame(ctx, conn)
+		if err != nil {
+			return err
+		}
+
+		if session == nil {
+			session, err = openSession()
+			if err != nil {
+				return err
+			}
+		}
+
+		var request parentRequest
+		if err := json.Unmarshal(payload, &request); err != nil {
+			return errors.New("invalid parent request")
+		}
+
+		response := parentResponse{Status: "invalid_request"}
+		switch request.Action {
+		case "login":
+			response.Status = "login_failed"
+			if session.Login(request.Password, now()) {
+				response.Status = "ok"
+			}
+		case "daily_usage":
+			if request.ChildID == "" || request.Day.IsZero() {
+				break
+			}
+			report, err := session.DailyUsage(request.ChildID, request.Day)
+			switch {
+			case errors.Is(err, control.ErrParentLoginRequired):
+				response.Status = "login_required"
+			case err != nil:
+				response.Status = "usage_unavailable"
+			default:
+				response = parentResponse{Status: "ok", Usage: &report}
+			}
+		}
+
+		if err := writeFrame(ctx, conn, response); err != nil {
+			return err
+		}
+	}
+}
