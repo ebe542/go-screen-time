@@ -1,6 +1,8 @@
 package control
 
 import (
+	"maps"
+	"slices"
 	"sync"
 	"time"
 )
@@ -58,4 +60,9 @@ func (l *ParentLogin) Authenticate(sid, password string, now time.Time) bool {
 	}
 	l.attempts[sid] = attempt
 	return false
+}
+
+// AllowedSIDs returns the configured parent accounts in deterministic order.
+func (l *ParentLogin) AllowedSIDs() []string {
+	return slices.Sorted(maps.Keys(l.auth.allowedSIDs))
 }

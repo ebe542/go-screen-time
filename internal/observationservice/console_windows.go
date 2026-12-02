@@ -71,7 +71,7 @@ func RunWithParentPipe(
 	}
 	var parentListener *observationpipe.Listener
 	if parentLogin != nil {
-		parentListener, err = observationpipe.Listen(parentPipeName)
+		parentListener, err = observationpipe.ListenParent(parentPipeName, parentLogin.AllowedSIDs())
 		if err != nil {
 			return fmt.Errorf("listen for parent connections: %w", err)
 		}

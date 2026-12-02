@@ -27,7 +27,7 @@ func TestParentProtocolRequiresLoginOnEachConnection(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	t.Cleanup(cancel)
-	connect := func() (*parentClient, net.Conn) {
+	connect := func() (*ParentClient, net.Conn) {
 		clientConn, serverConn := net.Pipe()
 		done := make(chan struct{})
 		go func() {
@@ -46,7 +46,7 @@ func TestParentProtocolRequiresLoginOnEachConnection(t *testing.T) {
 		})
 		return newParentClient(clientConn, func() error { return nil }), clientConn
 	}
-	assertDenied := func(client *parentClient) {
+	assertDenied := func(client *ParentClient) {
 		t.Helper()
 		if got, err := client.DailyUsage(ctx, childID, day); !errors.Is(err, control.ErrParentLoginRequired) || got.Actual != 0 || len(got.Apps) != 0 {
 			t.Fatalf("unauthenticated query = %+v, %v, want no usage and login required", got, err)

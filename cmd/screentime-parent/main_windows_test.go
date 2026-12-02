@@ -1,0 +1,112 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ebe542/go-screen-time/internal/usage"
+)
+
+func TestRunParentUsage(t *testing.T) {
+	const childID = "S-1-5-21-100-200-300-1002"
+	const pipe = `\\.\pipe\go-screen-time-observations-parent`
+	const password = "test parent password"
+	location := time.FixedZone("policy", 3600)
+	day := time.Date(2026, time.December, 2, 0, 0, 0, 0, location)
+	loginErr := errors.New("parent login failed")
+	dialErr := errors.New("parent pipe could not be verified")
+	fullExchange := []string{"dial", "password", "login", "usage", "close"}
+	for _, tt := range []struct {
+		name      string
+		date      string
+		report    usage.DailyUsage
+		dialErr   error
+		loginErr  error
+		wantError bool
+		wantCalls []string
+		wantText  []string
+	}{
+		{name: "invalid date", date: "2026-02-30", wantError: true},
+		{name: "missing date", wantError: true},
+		{name: "unverified service", date: "2026-12-02", dialErr: dialErr, wantError: true, wantCalls: []string{"dial"}},
+		{name: "failed login", date: "2026-12-02", loginErr: loginErr, wantError: true, wantCalls: []string{"dial", "password", "login", "close"}},
+		{name: "empty day", date: "2026-12-02", wantCalls: fullExchange, wantText: []string{"2026-12-02", "0s"}},
+		{name: "day with usage", date: "2026-12-02", wantCalls: fullExchange,
+			report: usage.DailyUsage{Actual: 3 * time.Minute, Apps: []usage.AppDailyUsage{
+				{AppID: "writer", Actual: 2 * time.Minute}, {AppID: "game", Actual: time.Minute},
+			}},
+			wantText: []string{"2026-12-02", "3m0s", "writer", "2m0s", "game", "1m0s"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var output bytes.Buffer
+			var calls []string
+			client := &testParentUsageClient{
+				login: func(_ context.Context, got string) error {
+					calls = append(calls, "login")
+					if got != password {
+						t.Error("login did not use the prompted password")
+					}
+					return tt.loginErr
+				},
+				read: func(_ context.Context, id string, date time.Time) (usage.DailyUsage, error) {
+					calls = append(calls, "usage")
+					if id != childID || !date.Equal(day) {
+						t.Errorf("query = (%q, %v), want (%q, %v)", id, date, childID, day)
+					}
+					return tt.report, nil
+				},
+				close: func() { calls = append(calls, "close") },
+			}
+			err := runParentUsage(context.Background(), []string{"-child", childID, "-date", tt.date}, location, &output,
+				func(_ context.Context, got string) (parentUsageClient, error) {
+					calls = append(calls, "dial")
+					if got != pipe {
+						t.Errorf("parent pipe = %q, want %q", got, pipe)
+					}
+					if tt.dialErr != nil {
+						return nil, tt.dialErr
+					}
+					return client, nil
+				}, func() (string, error) {
+					calls = append(calls, "password")
+					return password, nil
+				})
+			if (err != nil) != tt.wantError || !slices.Equal(calls, tt.wantCalls) {
+				t.Errorf("error = %v, calls = %v, want error = %t and calls = %v", err, calls, tt.wantError, tt.wantCalls)
+			}
+			if tt.wantError && output.Len() != 0 {
+				t.Errorf("failed command printed a report: %q", output.String())
+			}
+			for _, text := range tt.wantText {
+				if !strings.Contains(output.String(), text) {
+					t.Errorf("output %q does not contain %q", output.String(), text)
+				}
+			}
+		})
+	}
+}
+
+type testParentUsageClient struct {
+	login func(context.Context, string) error
+	read  func(context.Context, string, time.Time) (usage.DailyUsage, error)
+	close func()
+}
+
+func (c *testParentUsageClient) Login(ctx context.Context, password string) error {
+	return c.login(ctx, password)
+}
+
+func (c *testParentUsageClient) DailyUsage(ctx context.Context, childID string, day time.Time) (usage.DailyUsage, error) {
+	return c.read(ctx, childID, day)
+}
+
+func (c *testParentUsageClient) Close() error {
+	c.close()
+	return nil
+}

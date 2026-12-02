@@ -7,6 +7,7 @@ require (
 	github.com/ProtonMail/gopenpgp/v3 v3.5.2
 	golang.org/x/crypto v0.41.0
 	golang.org/x/sys v0.47.0
+	golang.org/x/term v0.34.0
 	modernc.org/sqlite v1.56.0
 )
 

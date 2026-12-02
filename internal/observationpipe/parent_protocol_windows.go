@@ -25,16 +25,16 @@ type parentResponse struct {
 	Usage  *usage.DailyUsage `json:"usage,omitempty"`
 }
 
-type parentClient struct {
+type ParentClient struct {
 	conn         net.Conn
 	verifyServer func() error
 }
 
-func newParentClient(conn net.Conn, verifyServer func() error) *parentClient {
-	return &parentClient{conn: conn, verifyServer: verifyServer}
+func newParentClient(conn net.Conn, verifyServer func() error) *ParentClient {
+	return &ParentClient{conn: conn, verifyServer: verifyServer}
 }
 
-func (c *parentClient) Login(ctx context.Context, password string) error {
+func (c *ParentClient) Login(ctx context.Context, password string) error {
 	response, err := c.exchange(ctx, parentRequest{Action: "login", Password: password})
 	if err != nil {
 		return err
@@ -45,7 +45,7 @@ func (c *parentClient) Login(ctx context.Context, password string) error {
 	return nil
 }
 
-func (c *parentClient) DailyUsage(
+func (c *ParentClient) DailyUsage(
 	ctx context.Context,
 	childID string,
 	day time.Time,
@@ -65,7 +65,37 @@ func (c *parentClient) DailyUsage(
 	return *response.Usage, nil
 }
 
-func (c *parentClient) exchange(ctx context.Context, request parentRequest) (parentResponse, error) {
+// DialParent opens a connection to the GoScreenTime parent pipe.
+func DialParent(ctx context.Context, name string) (*ParentClient, error) {
+	return dialParent(ctx, name, queryServiceStatus)
+}
+
+func dialParent(
+	ctx context.Context,
+	name string,
+	serviceStatus func() (uint32, bool, error),
+) (*ParentClient, error) {
+	sender, err := Dial(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+
+	verify := func() error {
+		return verifyServiceServer(sender.ServerPID, serviceStatus)
+	}
+	if err := verify(); err != nil {
+		_ = sender.Close()
+		return nil, err
+	}
+	return newParentClient(sender.conn, verify), nil
+}
+
+// Close closes the parent connection.
+func (c *ParentClient) Close() error {
+	return c.conn.Close()
+}
+
+func (c *ParentClient) exchange(ctx context.Context, request parentRequest) (parentResponse, error) {
 	if c.verifyServer == nil {
 		return parentResponse{}, errors.New("parent pipe server verifier required")
 	}

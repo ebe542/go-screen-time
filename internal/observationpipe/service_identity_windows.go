@@ -1,4 +1,4 @@
-package main
+package observationpipe
 
 import (
 	"fmt"
@@ -6,6 +6,11 @@ import (
 
 	"golang.org/x/sys/windows"
 )
+
+// VerifyGoScreenTimeService checks that the connected pipe belongs to the running service.
+func (s *Sender) VerifyGoScreenTimeService() error {
+	return verifyServiceServer(s.ServerPID, queryServiceStatus)
+}
 
 func queryServiceStatus() (pid uint32, running bool, err error) {
 	manager, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)

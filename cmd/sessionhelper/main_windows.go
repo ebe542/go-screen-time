@@ -83,7 +83,7 @@ func run() error {
 				decision.Access,
 				target,
 				func() error {
-					return verifyServiceServer(sender.ServerPID, queryServiceStatus)
+					return sender.VerifyGoScreenTimeService()
 				},
 				func() (sessionobserver.WindowTarget, error) {
 					current, err := (sessionobserver.WindowsForegroundSource{}).ForegroundProcess()
@@ -97,7 +97,7 @@ func run() error {
 				decision.Warning,
 				observation.ExecutablePath,
 				func() error {
-					return verifyServiceServer(sender.ServerPID, queryServiceStatus)
+					return sender.VerifyGoScreenTimeService()
 				},
 				func(appName string, remaining time.Duration) error {
 					log.Printf("advance warning: %s in %s", decision.Warning.Reason, remaining)

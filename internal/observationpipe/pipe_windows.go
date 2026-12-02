@@ -47,13 +47,17 @@ type Receiver struct {
 	conn net.Conn
 }
 
-// Listen creates a local named pipe.
+// Listen creates a local observation pipe.
 func Listen(name string) (*Listener, error) {
+	return listenWithSecurity(name, pipeSecurity)
+}
+
+func listenWithSecurity(name, security string) (*Listener, error) {
 	if err := validatePipeName(name); err != nil {
 		return nil, err
 	}
 	listener, err := winio.ListenPipe(name, &winio.PipeConfig{
-		SecurityDescriptor: pipeSecurity,
+		SecurityDescriptor: security,
 		InputBufferSize:    maxFrameSize + 4,
 		OutputBufferSize:   maxFrameSize + 4,
 	})
@@ -61,6 +65,32 @@ func Listen(name string) (*Listener, error) {
 		return nil, err
 	}
 	return &Listener{listener: listener}, nil
+}
+
+// ListenParent creates a local pipe for the configured parent accounts.
+func ListenParent(name string, allowedSIDs []string) (*Listener, error) {
+	security, err := parentPipeSecurity(allowedSIDs)
+	if err != nil {
+		return nil, err
+	}
+	return listenWithSecurity(name, security)
+}
+
+func parentPipeSecurity(allowedSIDs []string) (string, error) {
+	if len(allowedSIDs) == 0 {
+		return "", errors.New("parent pipe requires at least one account SID")
+	}
+
+	var security strings.Builder
+	security.WriteString("D:P(A;;GA;;;SY)(A;;GA;;;OW)")
+	for i, configured := range allowedSIDs {
+		sid, err := windows.StringToSid(configured)
+		if err != nil || sid.String() != configured {
+			return "", fmt.Errorf("invalid canonical SID for parent account %d", i+1)
+		}
+		fmt.Fprintf(&security, "(A;;GR;;;%s)(A;;0x2;;;%s)", sid, sid)
+	}
+	return security.String(), nil
 }
 
 // Accept waits for one connection. Cancelling ctx closes the listener.
