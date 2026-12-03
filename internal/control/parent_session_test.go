@@ -1,11 +1,47 @@
 package control
 
 import (
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/ebe542/go-screen-time/internal/usage"
 )
+
+func TestParentSessionWeeklyUsageUsesServiceCalendarDate(t *testing.T) {
+	const parentSID = "S-1-5-21-100-200-300-1001"
+	const childID = "S-1-5-21-100-200-300-1002"
+	const date = "2026-12-03"
+	location := time.FixedZone("policy", 3600)
+	wantDay := time.Date(2026, time.December, 3, 0, 0, 0, 0, location)
+	login := NewParentLogin(NewParentAuthenticator([]string{parentSID}, func(password string) bool {
+		return password == "test parent password"
+	}))
+	reads := 0
+	reports := NewParentUsageReports(location, nil, func(id string, from time.Time) ([]usage.DatedDailyUsage, error) {
+		reads++
+		if id != childID || !from.Equal(wantDay) || from.Location() != location {
+			t.Errorf("weekly query = (%q, %v), want (%q, %v)", id, from, childID, wantDay)
+		}
+		return []usage.DatedDailyUsage{{Date: date, DailyUsage: usage.DailyUsage{Actual: time.Minute}}}, nil
+	})
+	session := NewParentSessionWithReports(parentSID, login, reports)
+	if got, err := session.WeeklyUsage(childID, date); !errors.Is(err, ErrParentLoginRequired) || len(got) != 0 || reads != 0 {
+		t.Fatalf("unauthenticated report = %+v, error = %v, reads = %d", got, err, reads)
+	}
+	if !session.Login("test parent password", wantDay) {
+		t.Fatal("parent could not log in")
+	}
+	for _, invalid := range []string{"", "2026-02-30", "2026-12-03T00:00:00Z"} {
+		if got, err := session.WeeklyUsage(childID, invalid); err == nil || len(got) != 0 || reads != 0 {
+			t.Errorf("report for invalid date %q = %+v, error = %v, reads = %d", invalid, got, err, reads)
+		}
+	}
+	got, err := session.WeeklyUsage(childID, date)
+	if err != nil || len(got) != 1 || got[0].Date != date || got[0].Actual != time.Minute || reads != 1 {
+		t.Fatalf("weekly report = %+v, error = %v, reads = %d", got, err, reads)
+	}
+}
 
 func TestParentSessionRequiresLoginOnEachConnection(t *testing.T) {
 	const parentSID = "S-1-5-21-100-200-300-1001"

@@ -15,7 +15,7 @@ var ErrParentLoginRequired = errors.New("parent login required")
 type ParentSession struct {
 	sid           string
 	login         *ParentLogin
-	readDaily     func(string, time.Time) (usage.DailyUsage, error)
+	reports       ParentUsageReports
 	authenticated bool
 }
 
@@ -25,10 +25,19 @@ func NewParentSession(
 	login *ParentLogin,
 	readDaily func(string, time.Time) (usage.DailyUsage, error),
 ) *ParentSession {
+	return NewParentSessionWithReports(sid, login, ParentUsageReports{readDaily: readDaily})
+}
+
+// NewParentSessionWithReports starts a session with the configured usage readers.
+func NewParentSessionWithReports(
+	sid string,
+	login *ParentLogin,
+	reports ParentUsageReports,
+) *ParentSession {
 	return &ParentSession{
-		sid:       sid,
-		login:     login,
-		readDaily: readDaily,
+		sid:     sid,
+		login:   login,
+		reports: reports,
 	}
 }
 
@@ -43,8 +52,44 @@ func (s *ParentSession) DailyUsage(childID string, day time.Time) (usage.DailyUs
 	if !s.authenticated {
 		return usage.DailyUsage{}, ErrParentLoginRequired
 	}
-	if s.readDaily == nil {
+	if s.reports.readDaily == nil {
 		return usage.DailyUsage{}, errors.New("daily usage reader unavailable")
 	}
-	return s.readDaily(childID, day)
+	return s.reports.readDaily(childID, day)
+}
+
+// WeeklyUsage returns the report starting on a date in the policy time zone.
+func (s *ParentSession) WeeklyUsage(childID, startDate string) ([]usage.DatedDailyUsage, error) {
+	if !s.authenticated {
+		return nil, ErrParentLoginRequired
+	}
+	if s.reports.location == nil || s.reports.readWeekly == nil {
+		return nil, errors.New("weekly usage reader unavailable")
+	}
+
+	day, err := time.ParseInLocation(time.DateOnly, startDate, s.reports.location)
+	if err != nil || day.Format(time.DateOnly) != startDate {
+		return nil, errors.New("weekly usage requires a local date in YYYY-MM-DD format")
+	}
+	return s.reports.readWeekly(childID, day)
+}
+
+// ParentUsageReports provides access to recorded usage in the policy time zone.
+type ParentUsageReports struct {
+	location   *time.Location
+	readDaily  func(string, time.Time) (usage.DailyUsage, error)
+	readWeekly func(string, time.Time) ([]usage.DatedDailyUsage, error)
+}
+
+// NewParentUsageReports configures the readers for parent usage reports.
+func NewParentUsageReports(
+	location *time.Location,
+	readDaily func(string, time.Time) (usage.DailyUsage, error),
+	readWeekly func(string, time.Time) ([]usage.DatedDailyUsage, error),
+) ParentUsageReports {
+	return ParentUsageReports{
+		location:   location,
+		readDaily:  readDaily,
+		readWeekly: readWeekly,
+	}
 }

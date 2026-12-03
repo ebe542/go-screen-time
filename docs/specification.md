@@ -405,7 +405,7 @@ Define parent operations independently of how a client connects. The Windows ser
 | Update rules | Accept a child ID, updated rules and the expected revision. Validate the rules and report a conflict if another client has already changed them. |
 | Grant bonus time | Accept a child ID, an optional app ID and a duration. Validate and record the grant in the service. |
 
-Use the weekly usage report as the first shared operation and expose it through the existing pipe. Keep the current daily CLI invocation compatible. Design and test the HTTPS endpoint separately before enabling network access.
+The weekly usage report uses the shared operation through the existing pipe. The daily CLI invocation remains available. Design and test the HTTPS endpoint separately before enabling network access.
 
 ### Parent CLI setup and Windows smoke test
 
@@ -424,6 +424,12 @@ Restart the registered `GoScreenTime` service after updating its profile. Under 
 
 ```powershell
 go run ./cmd/screentime-parent -child '<child Windows SID>' -date (Get-Date -Format yyyy-MM-dd)
+```
+
+Add `-week` to show seven consecutive days starting with the selected date. Each day shows its total and any recorded app usage. Days without entries show `Total: 0s`. The service interprets the start date in its policy time zone.
+
+```powershell
+go run ./cmd/screentime-parent -child '<child Windows SID>' -week -date 2026-12-02
 ```
 
 The client verifies the running service before prompting for the password. The default parent pipe is `\\.\pipe\go-screen-time-observations-parent`. If the service uses a custom observation pipe, add `-pipe` to the client command and use the service's pipe name with `-parent` appended.

@@ -13,7 +13,6 @@ import (
 	"github.com/ebe542/go-screen-time/internal/control"
 	"github.com/ebe542/go-screen-time/internal/observationpipe"
 	"github.com/ebe542/go-screen-time/internal/storage/sqlite"
-	"github.com/ebe542/go-screen-time/internal/usage"
 )
 
 const maximumObservationGap = 15 * time.Second
@@ -92,8 +91,9 @@ func RunWithParentPipe(
 	go func() {
 		done <- Serve(runCtx, listener, intake, activeConsoleSession, time.Now, report)
 	}()
+	reports := control.NewParentUsageReports(location, store.DailyUsage, store.WeeklyUsage)
 	go func() {
-		done <- serveParentPipe(runCtx, parentListener, parentLogin, store.DailyUsage)
+		done <- serveParentPipe(runCtx, parentListener, parentLogin, reports)
 	}()
 
 	err = <-done
@@ -124,7 +124,7 @@ func serveParentPipe(
 	ctx context.Context,
 	listener *observationpipe.Listener,
 	login *control.ParentLogin,
-	readDaily func(string, time.Time) (usage.DailyUsage, error),
+	reports control.ParentUsageReports,
 ) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup
@@ -157,7 +157,7 @@ func serveParentPipe(
 
 			sessionCtx, endSession := context.WithTimeout(runCtx, 5*time.Minute)
 			defer endSession()
-			_ = receiver.ServeParent(sessionCtx, login, readDaily, time.Now)
+			_ = receiver.ServeParentWithReports(sessionCtx, login, reports, time.Now)
 		})
 	}
 }

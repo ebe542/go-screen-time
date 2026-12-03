@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"reflect"
 	"testing"
 	"time"
 
@@ -70,6 +71,60 @@ func TestParentProtocolRequiresLoginOnEachConnection(t *testing.T) {
 	}
 	reconnected, _ := connect()
 	assertDenied(reconnected)
+}
+
+func TestParentProtocolWeeklyUsage(t *testing.T) {
+	const parentSID = "S-1-5-21-100-200-300-1001"
+	const password = "test parent password"
+	const childID = "child-a"
+	location := time.FixedZone("policy", 3600)
+	first := time.Date(2026, time.December, 3, 0, 0, 0, 0, location)
+	want := make([]usage.DatedDailyUsage, 7)
+	for i := range want {
+		want[i].Date = first.AddDate(0, 0, i).Format(time.DateOnly)
+	}
+	want[0].Actual = 3 * time.Minute
+	want[0].Apps = []usage.AppDailyUsage{{AppID: "writer", Actual: 3 * time.Minute}}
+	want[6].Actual = time.Minute
+	want[6].Apps = []usage.AppDailyUsage{{AppID: "game", Actual: time.Minute}}
+
+	login := control.NewParentLogin(control.NewParentAuthenticator([]string{parentSID}, func(candidate string) bool {
+		return candidate == password
+	}))
+	reports := control.NewParentUsageReports(location, nil, func(id string, from time.Time) ([]usage.DatedDailyUsage, error) {
+		if id != childID || !from.Equal(first) || from.Location() != location {
+			return nil, errors.New("unexpected weekly usage query")
+		}
+		return want, nil
+	})
+	session := control.NewParentSessionWithReports(parentSID, login, reports)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	clientConn, serverConn := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = serveParentConnection(ctx, serverConn, session, func() time.Time { return first })
+	}()
+	defer func() {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+		<-done
+	}()
+
+	client := newParentClient(clientConn, func() error { return nil })
+	if got, err := client.WeeklyUsage(ctx, childID, want[0].Date); !errors.Is(err, control.ErrParentLoginRequired) || len(got) != 0 {
+		t.Fatalf("unauthenticated weekly report = %+v, %v, want login required", got, err)
+	}
+	if err := client.Login(ctx, password); err != nil {
+		t.Fatalf("parent login: %v", err)
+	}
+	if got, err := client.WeeklyUsage(ctx, childID, "2026-02-30"); err == nil || len(got) != 0 {
+		t.Fatalf("weekly report for an invalid date = %+v, %v, want an error", got, err)
+	}
+	if got, err := client.WeeklyUsage(ctx, childID, want[0].Date); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("weekly report = %+v, %v, want %+v", got, err, want)
+	}
 }
 
 func TestParentClientDoesNotSendPasswordToUnverifiedServer(t *testing.T) {

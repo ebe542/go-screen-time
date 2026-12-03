@@ -21,9 +21,16 @@ func TestRunParentUsage(t *testing.T) {
 	loginErr := errors.New("parent login failed")
 	dialErr := errors.New("parent pipe could not be verified")
 	fullExchange := []string{"dial", "password", "login", "usage", "close"}
+	weekReport := make([]usage.DatedDailyUsage, 7)
+	for i := range weekReport {
+		weekReport[i].Date = day.AddDate(0, 0, i).Format(time.DateOnly)
+	}
+	weekReport[0].Actual = 3 * time.Minute
+	weekReport[0].Apps = []usage.AppDailyUsage{{AppID: "writer", Actual: 3 * time.Minute}}
 	for _, tt := range []struct {
 		name      string
 		date      string
+		weekly    bool
 		report    usage.DailyUsage
 		dialErr   error
 		loginErr  error
@@ -35,12 +42,21 @@ func TestRunParentUsage(t *testing.T) {
 		{name: "missing date", wantError: true},
 		{name: "unverified service", date: "2026-12-02", dialErr: dialErr, wantError: true, wantCalls: []string{"dial"}},
 		{name: "failed login", date: "2026-12-02", loginErr: loginErr, wantError: true, wantCalls: []string{"dial", "password", "login", "close"}},
+		{name: "weekly login fails", date: "2026-12-02", weekly: true, loginErr: loginErr, wantError: true, wantCalls: []string{"dial", "password", "login", "close"}},
 		{name: "empty day", date: "2026-12-02", wantCalls: fullExchange, wantText: []string{"2026-12-02", "0s"}},
 		{name: "day with usage", date: "2026-12-02", wantCalls: fullExchange,
 			report: usage.DailyUsage{Actual: 3 * time.Minute, Apps: []usage.AppDailyUsage{
 				{AppID: "writer", Actual: 2 * time.Minute}, {AppID: "game", Actual: time.Minute},
 			}},
 			wantText: []string{"2026-12-02", "3m0s", "writer", "2m0s", "game", "1m0s"},
+		},
+		{name: "week with empty days", date: "2026-12-02", weekly: true,
+			wantCalls: []string{"dial", "password", "login", "weekly usage", "close"},
+			wantText: []string{
+				"2026-12-02  Total: 3m0s", "writer  3m0s", "2026-12-03  Total: 0s",
+				"2026-12-04  Total: 0s", "2026-12-05  Total: 0s", "2026-12-06  Total: 0s",
+				"2026-12-07  Total: 0s", "2026-12-08  Total: 0s",
+			},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -61,9 +77,20 @@ func TestRunParentUsage(t *testing.T) {
 					}
 					return tt.report, nil
 				},
+				readWeek: func(_ context.Context, id, date string) ([]usage.DatedDailyUsage, error) {
+					calls = append(calls, "weekly usage")
+					if id != childID || date != tt.date {
+						t.Errorf("weekly query = (%q, %q), want (%q, %q)", id, date, childID, tt.date)
+					}
+					return weekReport, nil
+				},
 				close: func() { calls = append(calls, "close") },
 			}
-			err := runParentUsage(context.Background(), []string{"-child", childID, "-date", tt.date}, location, &output,
+			args := []string{"-child", childID, "-date", tt.date}
+			if tt.weekly {
+				args = append(args, "-week")
+			}
+			err := runParentUsage(context.Background(), args, location, &output,
 				func(_ context.Context, got string) (parentUsageClient, error) {
 					calls = append(calls, "dial")
 					if got != pipe {
@@ -93,9 +120,10 @@ func TestRunParentUsage(t *testing.T) {
 }
 
 type testParentUsageClient struct {
-	login func(context.Context, string) error
-	read  func(context.Context, string, time.Time) (usage.DailyUsage, error)
-	close func()
+	login    func(context.Context, string) error
+	read     func(context.Context, string, time.Time) (usage.DailyUsage, error)
+	readWeek func(context.Context, string, string) ([]usage.DatedDailyUsage, error)
+	close    func()
 }
 
 func (c *testParentUsageClient) Login(ctx context.Context, password string) error {
@@ -104,6 +132,10 @@ func (c *testParentUsageClient) Login(ctx context.Context, password string) erro
 
 func (c *testParentUsageClient) DailyUsage(ctx context.Context, childID string, day time.Time) (usage.DailyUsage, error) {
 	return c.read(ctx, childID, day)
+}
+
+func (c *testParentUsageClient) WeeklyUsage(ctx context.Context, childID, startDate string) ([]usage.DatedDailyUsage, error) {
+	return c.readWeek(ctx, childID, startDate)
 }
 
 func (c *testParentUsageClient) Close() error {

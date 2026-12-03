@@ -23,6 +23,7 @@ const defaultParentPipe = `\\.\pipe\go-screen-time-observations-parent`
 type parentUsageClient interface {
 	Login(context.Context, string) error
 	DailyUsage(context.Context, string, time.Time) (usage.DailyUsage, error)
+	WeeklyUsage(context.Context, string, string) ([]usage.DatedDailyUsage, error)
 	Close() error
 }
 
@@ -67,6 +68,8 @@ func runParentUsage(
 	child := flags.String("child", "", "Windows SID of the child")
 	date := flags.String("date", "", "local date in YYYY-MM-DD format")
 	pipeName := flags.String("pipe", defaultParentPipe, "local parent pipe name")
+	week := flags.Bool("week", false, "show seven days starting on the given date")
+
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -99,20 +102,25 @@ func runParentUsage(
 	if err := client.Login(requestCtx, password); err != nil {
 		return fmt.Errorf("authenticate parent: %w", err)
 	}
+
+	if *week {
+		days, err := client.WeeklyUsage(requestCtx, *child, *date)
+		if err != nil {
+			return fmt.Errorf("read weekly usage: %w", err)
+		}
+		for _, entry := range days {
+			if err := printDailyUsage(output, entry.Date, entry.DailyUsage); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
 	report, err := client.DailyUsage(requestCtx, *child, day)
 	if err != nil {
 		return fmt.Errorf("read daily usage: %w", err)
 	}
-
-	if _, err := fmt.Fprintf(output, "%s  Total: %s\n", day.Format(time.DateOnly), report.Actual); err != nil {
-		return err
-	}
-	for _, app := range report.Apps {
-		if _, err := fmt.Fprintf(output, "  %s  %s\n", app.AppID, app.Actual); err != nil {
-			return err
-		}
-	}
-	return nil
+	return printDailyUsage(output, day.Format(time.DateOnly), report)
 }
 
 func readParentPassword(prompt string) (string, error) {
@@ -153,4 +161,16 @@ func runHashPassword(output io.Writer, readPassword func(string) (string, error)
 	}
 	_, err = fmt.Fprintln(output, verifier)
 	return err
+}
+
+func printDailyUsage(output io.Writer, date string, report usage.DailyUsage) error {
+	if _, err := fmt.Fprintf(output, "%s  Total: %s\n", date, report.Actual); err != nil {
+		return err
+	}
+	for _, app := range report.Apps {
+		if _, err := fmt.Fprintf(output, "  %s  %s\n", app.AppID, app.Actual); err != nil {
+			return err
+		}
+	}
+	return nil
 }

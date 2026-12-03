@@ -14,15 +14,17 @@ import (
 )
 
 type parentRequest struct {
-	Action   string    `json:"action"`
-	Password string    `json:"password,omitempty"`
-	ChildID  string    `json:"child_id,omitempty"`
-	Day      time.Time `json:"day,omitempty"`
+	Action    string    `json:"action"`
+	Password  string    `json:"password,omitempty"`
+	ChildID   string    `json:"child_id,omitempty"`
+	Day       time.Time `json:"day,omitempty"`
+	StartDate string    `json:"start_date,omitempty"`
 }
 
 type parentResponse struct {
-	Status string            `json:"status"`
-	Usage  *usage.DailyUsage `json:"usage,omitempty"`
+	Status string                  `json:"status"`
+	Usage  *usage.DailyUsage       `json:"usage,omitempty"`
+	Week   []usage.DatedDailyUsage `json:"week,omitempty"`
 }
 
 type ParentClient struct {
@@ -63,6 +65,28 @@ func (c *ParentClient) DailyUsage(
 		return usage.DailyUsage{}, errors.New("parent usage request failed")
 	}
 	return *response.Usage, nil
+}
+
+// WeeklyUsage requests seven days starting on the given local calendar date.
+func (c *ParentClient) WeeklyUsage(
+	ctx context.Context,
+	childID, startDate string,
+) ([]usage.DatedDailyUsage, error) {
+	response, err := c.exchange(ctx, parentRequest{
+		Action:    "weekly_usage",
+		ChildID:   childID,
+		StartDate: startDate,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if response.Status == "login_required" {
+		return nil, control.ErrParentLoginRequired
+	}
+	if response.Status != "ok" || len(response.Week) != 7 {
+		return nil, errors.New("parent weekly usage request failed")
+	}
+	return response.Week, nil
 }
 
 // DialParent opens a connection to the GoScreenTime parent pipe.
@@ -128,11 +152,22 @@ func serveParentConnection(
 	}, now)
 }
 
-// ServeParent handles requests from the Windows account connected to this pipe.
+// ServeParent handles requests with a daily usage reader.
 func (r *Receiver) ServeParent(
 	ctx context.Context,
 	login *control.ParentLogin,
 	readDaily func(string, time.Time) (usage.DailyUsage, error),
+	now func() time.Time,
+) error {
+	return r.ServeParentWithReports(ctx, login,
+		control.NewParentUsageReports(nil, readDaily, nil), now)
+}
+
+// ServeParentWithReports handles requests from the authenticated Windows peer.
+func (r *Receiver) ServeParentWithReports(
+	ctx context.Context,
+	login *control.ParentLogin,
+	reports control.ParentUsageReports,
 	now func() time.Time,
 ) error {
 	handle, ok := r.conn.(interface{ Fd() uintptr })
@@ -145,7 +180,7 @@ func (r *Receiver) ServeParent(
 		if err != nil {
 			return nil, err
 		}
-		return control.NewParentSession(peer.SID, login, readDaily), nil
+		return control.NewParentSessionWithReports(peer.SID, login, reports), nil
 	}, now)
 }
 
@@ -193,6 +228,19 @@ func serveParentRequests(
 				response.Status = "usage_unavailable"
 			default:
 				response = parentResponse{Status: "ok", Usage: &report}
+			}
+		case "weekly_usage":
+			if request.ChildID == "" {
+				break
+			}
+			week, err := session.WeeklyUsage(request.ChildID, request.StartDate)
+			switch {
+			case errors.Is(err, control.ErrParentLoginRequired):
+				response.Status = "login_required"
+			case err != nil:
+				response.Status = "usage_unavailable"
+			default:
+				response = parentResponse{Status: "ok", Week: week}
 			}
 		}
 
