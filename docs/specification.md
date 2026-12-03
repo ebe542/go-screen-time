@@ -174,34 +174,108 @@ go run ./cmd/sessionhelper -pipe '\\.\pipe\go-screen-time-observations'
 
 The developer confirmed this two-terminal test on Windows. The console service logs access decisions.
 
-### Registered Windows service smoke test
+### Install and run the Windows service
 
-Use Git Bash for the Go build and to run the session helper. Use an elevated PowerShell for service registration, file permissions, and service control.
+Use Git Bash in the repository root to build the service and its interactive helper.
 
 ```bash
 go build -o ./screentimed.exe ./cmd/screentimed
+go build -o ./sessionhelper.exe ./cmd/sessionhelper
 ```
 
-Prepare a fresh test directory under `ProgramData`. Give administrators and SYSTEM full access. Give LocalService read and execute access to the directory containing the executable and profile JSON, and modify access to a separate database directory. The child account must lack write access to the executable, configuration and database. Use the one-minute media app profile from the console smoke test.
+Open PowerShell as an administrator and change to the same repository root. Set `$profileSource` to a JSON file prepared using the [profile reference](#console-service-configuration). Save it as UTF-8 without a byte order mark. For parent access, first follow the [parent CLI setup](#parent-cli-setup-and-windows-smoke-test).
 
-In the elevated PowerShell, set `$exe`, `$config` and `$db` to the absolute paths in the test directory. Stop any console instance before starting the registered service. Use a free service name matching the name expected by the executable.
+Run the following block for a fresh installation. The existing-path checks keep it from overwriting an installation. The service runs as LocalService and can modify only the database directory within the installation. Standard users can run the interactive helper from `Program Files`.
 
 ```powershell
+$profileSource = (Get-Item -LiteralPath .\profiles.json -ErrorAction Stop).FullName
+$root = Join-Path $env:ProgramData 'GoScreenTime'
+$helperDir = Join-Path $env:ProgramFiles 'GoScreenTime'
+$helper = Join-Path $helperDir 'sessionhelper.exe'
+$exe = Join-Path $root 'screentimed.exe'
+$config = Join-Path $root 'profiles.json'
+$data = Join-Path $root 'data'
+$db = Join-Path $data 'usage.db'
+
+if ((Test-Path -LiteralPath $root) -or (Test-Path -LiteralPath $helper) -or
+    (Get-Service -Name GoScreenTime -ErrorAction SilentlyContinue)) {
+    throw 'An installation already exists. Use the update instructions below.'
+}
+Get-Item -LiteralPath .\screentimed.exe, .\sessionhelper.exe -ErrorAction Stop | Out-Null
+New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
+icacls.exe $root /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-19:(OI)(CI)RX'
+if ($LASTEXITCODE -ne 0) { throw 'Could not set service directory permissions.' }
+icacls.exe $root /inheritance:r
+if ($LASTEXITCODE -ne 0) { throw 'Could not remove inherited permissions.' }
+New-Item -ItemType Directory -Path $data -ErrorAction Stop | Out-Null
+icacls.exe $data /grant:r '*S-1-5-19:(OI)(CI)M'
+if ($LASTEXITCODE -ne 0) { throw 'Could not set database directory permissions.' }
+if (-not (Test-Path -LiteralPath $helperDir -PathType Container)) {
+    New-Item -ItemType Directory -Path $helperDir -ErrorAction Stop | Out-Null
+}
+Copy-Item -LiteralPath .\screentimed.exe -Destination $exe -ErrorAction Stop
+Copy-Item -LiteralPath .\sessionhelper.exe -Destination $helper -ErrorAction Stop
+Copy-Item -LiteralPath $profileSource -Destination $config -ErrorAction Stop
+
 $imagePath = '"{0}" -config "{1}" -db "{2}"' -f $exe, $config, $db
 New-Service -Name GoScreenTime -BinaryPathName $imagePath -StartupType Manual -ErrorAction Stop
 sc.exe config GoScreenTime obj= 'NT AUTHORITY\LocalService'
-if ($LASTEXITCODE -ne 0) { throw 'Could not configure LocalService' }
+if ($LASTEXITCODE -ne 0) { throw 'Could not configure LocalService.' }
 Start-Service -Name GoScreenTime -ErrorAction Stop
 Get-Service -Name GoScreenTime
 ```
 
-Expect `Running`. Connect the helper from Git Bash under the test account and leave the time-limited app in the foreground for at least 70 seconds. Stop the helper, then use `Stop-Service -Name GoScreenTime` and verify `Stopped` with `Get-Service`. Restart the service to check that it returns to `Running`.
+When the service shows `Running`, sign in to the child account and start the helper from a normal PowerShell terminal. Leave that terminal open while testing. Use `Ctrl+C` to stop the helper. Service startup and helper startup are separate steps. The installation above uses manual startup for both.
+
+```powershell
+& "$env:ProgramFiles\GoScreenTime\sessionhelper.exe" -pipe '\\.\pipe\go-screen-time-observations'
+```
+
+### Update or diagnose an existing service
+
+In an administrator PowerShell, inspect the registered executable, configuration and database paths.
+
+```powershell
+Get-CimInstance Win32_Service -Filter "Name='GoScreenTime'" |
+    Format-List State, StartName, PathName
+```
+
+After rebuilding the binaries, stop the helper with `Ctrl+C`. In an administrator PowerShell in the repository root, set `$exe` to the registered executable path, then replace the binaries. The existing configuration and database stay at their registered paths.
+
+```powershell
+$exe = Join-Path $env:ProgramData 'GoScreenTime\screentimed.exe'
+$helper = Join-Path $env:ProgramFiles 'GoScreenTime\sessionhelper.exe'
+
+Stop-Service -Name GoScreenTime -ErrorAction Stop
+Copy-Item -LiteralPath .\screentimed.exe -Destination $exe -ErrorAction Stop
+Copy-Item -LiteralPath .\sessionhelper.exe -Destination $helper -ErrorAction Stop
+Start-Service -Name GoScreenTime -ErrorAction Stop
+Get-Service -Name GoScreenTime
+```
+
+Run `Restart-Service -Name GoScreenTime` from administrator PowerShell after editing the active JSON profile. If the helper reports `context deadline exceeded`, check the service state, the pipe name and whether the registered executable is the current build. Restarting a service reloads the executable at its registered path.
+
+If the entire registered directory is missing, use the directory, permissions and copy commands in the installation section to prepare a fresh location. Choose an unused `$root` and keep any working copy of the helper. Skip the existing-registration check and the `New-Service` and `sc.exe config` commands for this repair. Verify `StartName` is `NT AUTHORITY\LocalService`, stop the registered service if it is running, and update its command line as follows. A new database starts with empty usage totals.
+
+```powershell
+$service = Get-CimInstance Win32_Service -Filter "Name='GoScreenTime'" -ErrorAction Stop
+$imagePath = '"{0}" -config "{1}" -db "{2}"' -f $exe, $config, $db
+$result = Invoke-CimMethod -InputObject $service -MethodName Change `
+    -Arguments @{ PathName = $imagePath } -ErrorAction Stop
+if ($result.ReturnValue -ne 0) { throw "Could not update service: $($result.ReturnValue)" }
+Start-Service -Name GoScreenTime -ErrorAction Stop
+Get-Service -Name GoScreenTime
+```
+
+### Registered Windows service smoke test
+
+Use a profile with one time-limited application and leave it in the foreground under the child account for at least 70 seconds. Stop the helper, then use `Stop-Service -Name GoScreenTime` from administrator PowerShell and verify `Stopped` with `Get-Service`. Restart the service to check that it returns to `Running`.
 
 To inspect the persisted decision in the same local day, stop the registered service again and run `& $exe -config $config -db $db` from the elevated PowerShell. Reconnect the helper and bring the media app to the foreground. Expect `blocked` on its first observation. Use the registered service for the warning and close test below.
 
 ### Windows warning and close smoke test
 
-Use the registered `GoScreenTime` service and run the current helper under the test account. Set up a Start menu shortcut for the helper in that account with the `GoScreenTime.SessionHelper` AppUserModelID. Windows PowerShell 5.1 is required for toast delivery. See [Microsoft's shortcut setup instructions](https://learn.microsoft.com/en-us/windows/win32/shell/enable-desktop-toast-with-appusermodelid).
+Use the registered `GoScreenTime` service and run the current helper under the test account. In that account, set up the [toast shortcut](#register-the-toast-shortcut) before testing visible notifications. Windows PowerShell 5.1 is required for toast delivery.
 
 1. Configure a disposable desktop application with a one-minute app limit and all-day windows. Use a fresh app ID or a fresh test database, leave time in the shared daily budget, and omit the optional break rule. Restart the service after editing the profile.
 2. Connect the helper to the registered service and keep the test app in the foreground. Expect a Windows toast with the executable name and remaining time. If the banner is absent, check the notification center with `Win+N` and look for `advance warning notification` in the helper output.
@@ -209,6 +283,102 @@ Use the registered `GoScreenTime` service and run the current helper under the t
 4. Launch the same app again and bring it to the foreground. Expect another close request while the limit remains exhausted. The helper enforces the limit on the observed foreground window. Launch-time prevention remains planned.
 
 The developer confirmed visible warnings, normal closure, and continued enforcement after reopening a desktop test application on Windows. Toast visibility and closure in full-screen games remain to be verified.
+
+#### Register the toast shortcut
+
+Run the following in a normal **Windows PowerShell 5.1** (`powershell.exe`) under the child or test account. The script creates or updates the Start menu shortcut for the installed helper and assigns its AppUserModelID. [Microsoft's shortcut setup instructions](https://learn.microsoft.com/en-us/windows/win32/shell/enable-desktop-toast-with-appusermodelid)
+
+```powershell
+$appId = 'GoScreenTime.SessionHelper'
+$exe = (Get-Item -LiteralPath "$env:ProgramFiles\GoScreenTime\sessionhelper.exe" -ErrorAction Stop).FullName
+$link = Join-Path ([Environment]::GetFolderPath('Programs')) 'Go Screen Time.lnk'
+
+if (-not ('GoScreenTimeShortcut' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+
+public static class GoScreenTimeShortcut
+{
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    private struct PropertyKey
+    {
+        public Guid FormatId;
+        public uint PropertyId;
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 24)]
+    private struct PropVariant
+    {
+        [FieldOffset(0)] public ushort Type;
+        [FieldOffset(8)] public IntPtr Value;
+    }
+
+    [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IPropertyStore
+    {
+        void GetCount(out uint count);
+        void GetAt(uint index, out PropertyKey key);
+        void GetValue(ref PropertyKey key, out PropVariant value);
+        void SetValue(ref PropertyKey key, ref PropVariant value);
+        void Commit();
+    }
+
+    public static void SetAppId(string path, string appId)
+    {
+        var linkType = Type.GetTypeFromCLSID(new Guid("00021401-0000-0000-C000-000000000046"));
+        var link = Activator.CreateInstance(linkType);
+        try
+        {
+            var file = (IPersistFile)link;
+            file.Load(path, 2);
+            var properties = (IPropertyStore)link;
+            var key = new PropertyKey {
+                FormatId = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"),
+                PropertyId = 5
+            };
+            var value = new PropVariant {
+                Type = 31,
+                Value = Marshal.StringToCoTaskMemUni(appId)
+            };
+            try
+            {
+                properties.SetValue(ref key, ref value);
+                properties.Commit();
+                file.Save(path, true);
+            }
+            finally { Marshal.FreeCoTaskMem(value.Value); }
+        }
+        finally { Marshal.ReleaseComObject(link); }
+    }
+}
+'@ -ErrorAction Stop
+}
+
+$shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
+$shortcut.TargetPath = $exe
+$shortcut.Arguments = '-pipe \\.\pipe\go-screen-time-observations'
+$shortcut.Save()
+[GoScreenTimeShortcut]::SetAppId($link, $appId)
+Get-StartApps | Where-Object AppID -eq $appId
+```
+
+If Windows has just created the shortcut, repeat `Get-StartApps` after a short delay. For a service with a custom observation pipe, use that pipe in `$shortcut.Arguments`.
+
+To check notification delivery independently of usage tracking, send a sample toast from the same Windows PowerShell 5.1 session. Look for the banner or the entry in `Win+N`.
+
+```powershell
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime] | Out-Null
+[Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType=WindowsRuntime] | Out-Null
+[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType=WindowsRuntime] | Out-Null
+
+$xml = [Windows.Data.Xml.Dom.XmlDocument]::new()
+$xml.LoadXml('<toast><visual><binding template="ToastGeneric"><text>game.exe</text><text>Noch 23 Sekunden</text></binding></visual></toast>')
+$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('GoScreenTime.SessionHelper').Show($toast)
+```
 
 ### AppLocker launch-control investigation
 
@@ -223,6 +393,42 @@ Launch-time enforcement remains experimental. Any further enforcement trial shou
 Grant parent access only to designated Windows accounts and require the parent password before exposing administrative operations. Store a salted password verifier, rate-limit attempts and expire inactive sessions. Authenticate administrative requests at the service boundary. Enrollment and recovery require a Windows administrator.
 
 Show parents daily totals per child and time-limited entry, with timestamps for recorded usage intervals, breaks, denials, bonus grants and monitoring gaps. Keep data local and define retention and deletion controls before release. Use configured entry IDs for usage records and keep window titles, content, input, raw browsing URLs and plaintext secrets out of logs. Give children access to their own remaining time, the reason for a block and when they can next try the entry.
+
+### Parent service interface
+
+Define parent operations independently of how a client connects. The Windows service authorizes and executes each operation. The local CLI uses the parent named pipe. A future HTTPS endpoint can call the same operations for network clients with its own authentication. The service derives the parent identity from the authenticated connection and authorizes access to the child identified by the request. Pipe authentication uses the Windows peer SID and parent password.
+
+| Planned operation | Request and result |
+| --- | --- |
+| Read daily or weekly usage | Accept a child ID and a calendar date in `YYYY-MM-DD` format. Interpret the date in the service's policy time zone. Return recorded foreground time in total and per app. Weekly results include seven consecutive days, including days with zero usage. |
+| Read rules | Accept a child ID and return the current rules and their revision. |
+| Update rules | Accept a child ID, updated rules and the expected revision. Validate the rules and report a conflict if another client has already changed them. |
+| Grant bonus time | Accept a child ID, an optional app ID and a duration. Validate and record the grant in the service. |
+
+Use the weekly usage report as the first shared operation and expose it through the existing pipe. Keep the current daily CLI invocation compatible. Design and test the HTTPS endpoint separately before enabling network access.
+
+### Parent CLI setup and Windows smoke test
+
+Under the parent Windows account, run `whoami.exe /user` in PowerShell to find the account SID, then run `go run ./cmd/screentime-parent hash-password` from the project directory. Enter the password twice. The command prints the Argon2id verifier to standard output.
+
+In the service profile, keep the existing `children` array and add this top-level property. Use the parent account SID and the complete verifier printed by the command.
+
+```json
+"parents": {
+  "allowed_sids": ["<parent Windows SID>"],
+  "password_verifier": "<complete Argon2id verifier>"
+}
+```
+
+Restart the registered `GoScreenTime` service after updating its profile. Under the parent account, request a report in a PowerShell terminal. Use the SID from the child profile and a date in the service's local time zone.
+
+```powershell
+go run ./cmd/screentime-parent -child '<child Windows SID>' -date (Get-Date -Format yyyy-MM-dd)
+```
+
+The client verifies the running service before prompting for the password. The default parent pipe is `\\.\pipe\go-screen-time-observations-parent`. If the service uses a custom observation pipe, add `-pipe` to the client command and use the service's pipe name with `-parent` appended.
+
+On 2026-12-02, the developer confirmed that the registered service returned `Total: 0s` with a fresh database. After running the session helper under the child account and using LibreOffice Writer, the same parent query reported `1m6.3989596s` in total and under `writer-smoke`.
 
 ## Acceptance criteria
 

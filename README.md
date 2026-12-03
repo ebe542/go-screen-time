@@ -27,6 +27,8 @@ The project is at the design stage. The [specification](docs/specification.md) d
 
 Use the [child profile JSON reference](docs/specification.md#console-service-configuration) to create a configuration file for `screentimed -config`.
 
+To set up the registered Windows service and the interactive helper, follow the [Windows installation instructions](docs/specification.md#install-and-run-the-windows-service). For password setup and daily reports, see the [parent CLI instructions](docs/specification.md#parent-cli-setup-and-windows-smoke-test).
+
 ## Verify a milestone
 
 Run the standard checks:

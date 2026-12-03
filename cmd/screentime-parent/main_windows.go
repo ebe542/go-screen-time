@@ -13,6 +13,7 @@ import (
 
 	"golang.org/x/term"
 
+	"github.com/ebe542/go-screen-time/internal/control"
 	"github.com/ebe542/go-screen-time/internal/observationpipe"
 	"github.com/ebe542/go-screen-time/internal/usage"
 )
@@ -29,10 +30,24 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	err := runParentUsage(ctx, os.Args[1:], time.Local, os.Stdout,
-		func(ctx context.Context, pipeName string) (parentUsageClient, error) {
-			return observationpipe.DialParent(ctx, pipeName)
-		}, readParentPassword)
+	args := os.Args[1:]
+	var err error
+	if len(args) > 0 && args[0] == "hash-password" {
+		if len(args) != 1 {
+			err = errors.New("usage: screentime-parent hash-password")
+		} else {
+			err = runHashPassword(os.Stdout, readParentPassword)
+		}
+	} else {
+		err = runParentUsage(ctx, args, time.Local, os.Stdout,
+			func(ctx context.Context, pipeName string) (parentUsageClient, error) {
+				return observationpipe.DialParent(ctx, pipeName)
+			},
+			func() (string, error) {
+				return readParentPassword("Parent password: ")
+			},
+		)
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -100,12 +115,12 @@ func runParentUsage(
 	return nil
 }
 
-func readParentPassword() (string, error) {
+func readParentPassword(prompt string) (string, error) {
 	fd := int(os.Stdin.Fd())
 	if !term.IsTerminal(fd) {
 		return "", errors.New("open a Windows terminal to enter the parent password")
 	}
-	fmt.Fprint(os.Stderr, "Parent password: ")
+	fmt.Fprint(os.Stderr, prompt)
 	password, err := term.ReadPassword(fd)
 	fmt.Fprintln(os.Stderr)
 	if err != nil {
@@ -113,4 +128,29 @@ func readParentPassword() (string, error) {
 	}
 	defer clear(password)
 	return string(password), nil
+}
+
+func runHashPassword(output io.Writer, readPassword func(string) (string, error)) error {
+	password, err := readPassword("New parent password: ")
+	if err != nil {
+		return fmt.Errorf("read new parent password: %w", err)
+	}
+	if password == "" {
+		return errors.New("parent password must not be empty")
+	}
+
+	confirmation, err := readPassword("Repeat parent password: ")
+	if err != nil {
+		return fmt.Errorf("read password confirmation: %w", err)
+	}
+	if password != confirmation {
+		return errors.New("parent passwords do not match")
+	}
+
+	verifier, err := control.HashParentPassword(password)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(output, verifier)
+	return err
 }
