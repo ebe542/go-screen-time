@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/ebe542/go-screen-time/internal/policy"
@@ -35,6 +36,7 @@ type Assignment struct {
 type Registry struct {
 	bySID      map[string]map[string]Assignment
 	breakRules map[string]policy.BreakRule
+	profiles   map[string]ChildProfile
 }
 
 // NewRegistry builds a registry and rejects ambiguous profile assignments.
@@ -42,6 +44,7 @@ func NewRegistry(profiles []ChildProfile) (*Registry, error) {
 	registry := &Registry{
 		bySID:      make(map[string]map[string]Assignment, len(profiles)),
 		breakRules: make(map[string]policy.BreakRule, len(profiles)),
+		profiles:   make(map[string]ChildProfile, len(profiles)),
 	}
 
 	for _, profile := range profiles {
@@ -52,9 +55,11 @@ func NewRegistry(profiles []ChildProfile) (*Registry, error) {
 			return nil, fmt.Errorf("duplicate child profile for SID %q", profile.SID)
 		}
 
+		profile = cloneChildProfile(profile)
 		byPath := make(map[string]Assignment)
 		appIDs := make(map[string]struct{}, len(profile.Apps))
-		for _, app := range profile.Apps {
+		for i := range profile.Apps {
+			app := &profile.Apps[i]
 			if strings.TrimSpace(app.ID) == "" {
 				return nil, fmt.Errorf("managed app for SID %q requires an ID", profile.SID)
 			}
@@ -68,9 +73,8 @@ func NewRegistry(profiles []ChildProfile) (*Registry, error) {
 				AppID:   app.ID,
 			}
 			if app.Policy != nil {
-				configured := *app.Policy
-				configured.BreakRule = profile.BreakRule
-				assignment.Policy = &configured
+				app.Policy.BreakRule = profile.BreakRule
+				assignment.Policy = app.Policy
 			}
 			for _, executable := range app.ExecutablePaths {
 				key, ok := executableKey(executable)
@@ -87,6 +91,7 @@ func NewRegistry(profiles []ChildProfile) (*Registry, error) {
 		}
 		registry.bySID[profile.SID] = byPath
 		registry.breakRules[profile.SID] = profile.BreakRule
+		registry.profiles[profile.SID] = profile
 	}
 
 	return registry, nil
@@ -119,4 +124,34 @@ func executableKey(executable string) (string, bool) {
 // BreakRules returns a copy of the configured child break rules.
 func (r *Registry) BreakRules() map[string]policy.BreakRule {
 	return maps.Clone(r.breakRules)
+}
+
+// Profile returns a copy of the active rules for the given child SID.
+func (r *Registry) Profile(sid string) (ChildProfile, bool) {
+	profile, found := r.profiles[sid]
+	if !found {
+		return ChildProfile{}, false
+	}
+	return cloneChildProfile(profile), true
+}
+
+func cloneChildProfile(profile ChildProfile) ChildProfile {
+	profile.Apps = slices.Clone(profile.Apps)
+	for i := range profile.Apps {
+		app := &profile.Apps[i]
+		app.ExecutablePaths = slices.Clone(app.ExecutablePaths)
+		if app.Policy == nil {
+			continue
+		}
+
+		access := *app.Policy
+		access.Schedule.WeekdayWindows = slices.Clone(access.Schedule.WeekdayWindows)
+		access.Schedule.WeekendWindows = slices.Clone(access.Schedule.WeekendWindows)
+		if access.AppLimit != nil {
+			limit := *access.AppLimit
+			access.AppLimit = &limit
+		}
+		app.Policy = &access
+	}
+	return profile
 }

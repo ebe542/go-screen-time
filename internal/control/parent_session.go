@@ -4,6 +4,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/ebe542/go-screen-time/internal/managedapps"
 	"github.com/ebe542/go-screen-time/internal/usage"
 )
 
@@ -76,9 +77,10 @@ func (s *ParentSession) WeeklyUsage(childID, startDate string) ([]usage.DatedDai
 
 // ParentUsageReports provides access to recorded usage in the policy time zone.
 type ParentUsageReports struct {
-	location   *time.Location
-	readDaily  func(string, time.Time) (usage.DailyUsage, error)
-	readWeekly func(string, time.Time) ([]usage.DatedDailyUsage, error)
+	location    *time.Location
+	readDaily   func(string, time.Time) (usage.DailyUsage, error)
+	readWeekly  func(string, time.Time) ([]usage.DatedDailyUsage, error)
+	readProfile func(string) (managedapps.ChildProfile, bool)
 }
 
 // NewParentUsageReports configures the readers for parent usage reports.
@@ -92,4 +94,12 @@ func NewParentUsageReports(
 		readDaily:  readDaily,
 		readWeekly: readWeekly,
 	}
+}
+
+// WithChildProfiles adds the active profile reader to the parent operations.
+func (r ParentUsageReports) WithChildProfiles(
+	read func(string) (managedapps.ChildProfile, bool),
+) ParentUsageReports {
+	r.readProfile = read
+	return r
 }

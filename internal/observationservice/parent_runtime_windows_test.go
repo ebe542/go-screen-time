@@ -22,17 +22,18 @@ import (
 	"github.com/ebe542/go-screen-time/internal/usage"
 )
 
-func TestRunWithParentPipeReturnsWeeklyUsageFromSQLite(t *testing.T) {
+func TestRunWithParentPipeReturnsWeeklyUsageAndChildRules(t *testing.T) {
 	const password = "test parent password"
 	const childID = "S-1-5-21-100-200-300-1200"
 	const appID = "writer"
+	const writerPath = `C:\School\writer.exe`
 	verifier, err := control.HashParentPassword(password)
 	if err != nil {
 		t.Fatal(err)
 	}
 	sid, _ := testWindowsIdentity(t)
-	config := fmt.Sprintf(`{"children":[{"sid":%q,"apps":[]}],"parents":{"allowed_sids":[%q],"password_verifier":%q}}`,
-		childID, sid, verifier)
+	config := fmt.Sprintf(`{"children":[{"sid":%q,"apps":[{"id":%q,"executable_paths":[%q]}]}],"parents":{"allowed_sids":[%q],"password_verifier":%q}}`,
+		childID, appID, writerPath, sid, verifier)
 	configPath, dbPath, pipeName, parentPipeName := parentRuntimePaths(t, config)
 	location := time.FixedZone("policy", 3600)
 	first := time.Date(2026, time.December, 3, 0, 0, 0, 0, location)
@@ -85,6 +86,7 @@ func TestRunWithParentPipeReturnsWeeklyUsageFromSQLite(t *testing.T) {
 	type response struct {
 		Status string                  `json:"status"`
 		Week   []usage.DatedDailyUsage `json:"week"`
+		Rules  *control.ChildRules     `json:"rules"`
 	}
 	exchange := func(request map[string]string) response {
 		t.Helper()
@@ -115,8 +117,20 @@ func TestRunWithParentPipeReturnsWeeklyUsageFromSQLite(t *testing.T) {
 		}
 		return result
 	}
+	readRules := map[string]string{"action": "child_rules", "child_id": childID}
+	if got := exchange(readRules); got.Status != "login_required" || got.Rules != nil {
+		t.Errorf("rules before login = %+v, want login required and no rules", got)
+	}
 	if got := exchange(map[string]string{"action": "login", "password": password}); got.Status != "ok" {
 		t.Fatalf("parent login returned %q", got.Status)
+	}
+	if got := exchange(readRules); got.Status != "ok" || got.Rules == nil || got.Rules.ChildID != childID || len(got.Rules.Apps) != 1 {
+		t.Errorf("child rules = %+v, want one configured app", got)
+	} else if app := got.Rules.Apps[0]; app.ID != appID || app.Policy != nil || len(app.ExecutablePaths) != 1 || app.ExecutablePaths[0] != writerPath {
+		t.Errorf("child app = %+v, want unrestricted writer at %q", app, writerPath)
+	}
+	if got := exchange(map[string]string{"action": "child_rules", "child_id": "unknown"}); got.Status != "child_not_found" || got.Rules != nil {
+		t.Errorf("unknown child rules = %+v, want child not found and no rules", got)
 	}
 	got := exchange(map[string]string{"action": "weekly_usage", "child_id": childID, "start_date": "2026-12-03"})
 	if got.Status != "ok" || len(got.Week) != 7 {

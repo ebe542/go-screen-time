@@ -28,3 +28,9 @@ func (w UsageWindow) Allows(at time.Time) bool {
 	minute := at.Hour()*60 + at.Minute()
 	return w.startMinute <= minute && minute < w.endMinute
 }
+
+// ClockBounds returns the inclusive start and exclusive end in HH:MM format.
+func (w UsageWindow) ClockBounds() (start, end string) {
+	return fmt.Sprintf("%02d:%02d", w.startMinute/60, w.startMinute%60),
+		fmt.Sprintf("%02d:%02d", w.endMinute/60, w.endMinute%60)
+}

@@ -91,7 +91,7 @@ func RunWithParentPipe(
 	go func() {
 		done <- Serve(runCtx, listener, intake, activeConsoleSession, time.Now, report)
 	}()
-	reports := control.NewParentUsageReports(location, store.DailyUsage, store.WeeklyUsage)
+	reports := control.NewParentUsageReports(location, store.DailyUsage, store.WeeklyUsage).WithChildProfiles(registry.Profile)
 	go func() {
 		done <- serveParentPipe(runCtx, parentListener, parentLogin, reports)
 	}()

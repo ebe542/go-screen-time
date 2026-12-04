@@ -3,12 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/ebe542/go-screen-time/internal/control"
 	"github.com/ebe542/go-screen-time/internal/usage"
 )
 
@@ -119,11 +121,77 @@ func TestRunParentUsage(t *testing.T) {
 	}
 }
 
+func TestRunParentRules(t *testing.T) {
+	const childID = "S-1-5-21-100-200-300-1002"
+	loginErr := errors.New("parent login failed")
+	for _, tt := range []struct {
+		name      string
+		extraArgs []string
+		loginErr  error
+		wantError bool
+		wantCalls []string
+	}{
+		{name: "rules only", wantCalls: []string{"dial", "password", "login", "rules", "close"}},
+		{name: "failed login", loginErr: loginErr, wantError: true, wantCalls: []string{"dial", "password", "login", "close"}},
+		{name: "rules with week", extraArgs: []string{"-week"}, wantError: true},
+		{name: "rules with date", extraArgs: []string{"-date", "2026-12-03"}, wantError: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var output bytes.Buffer
+			var calls []string
+			client := &testParentUsageClient{
+				login: func(context.Context, string) error {
+					calls = append(calls, "login")
+					return tt.loginErr
+				},
+				readRules: func(_ context.Context, id string) (control.ChildRules, error) {
+					calls = append(calls, "rules")
+					if id != childID {
+						t.Errorf("rules requested for %q, want %q", id, childID)
+					}
+					return control.ChildRules{
+						ChildID: id,
+						Apps:    []control.ChildAppRule{{ID: "writer", ExecutablePaths: []string{`C:\School\writer.exe`}}},
+					}, nil
+				},
+				close: func() { calls = append(calls, "close") },
+			}
+			args := append([]string{"-child", childID, "-rules"}, tt.extraArgs...)
+			err := runParentUsage(context.Background(), args, time.UTC, &output,
+				func(context.Context, string) (parentUsageClient, error) {
+					calls = append(calls, "dial")
+					return client, nil
+				}, func() (string, error) {
+					calls = append(calls, "password")
+					return "test parent password", nil
+				})
+			if (err != nil) != tt.wantError || !slices.Equal(calls, tt.wantCalls) {
+				t.Fatalf("error = %v, calls = %v, want error = %t and calls = %v", err, calls, tt.wantError, tt.wantCalls)
+			}
+			if tt.wantError {
+				if output.Len() != 0 {
+					t.Errorf("failed command printed rules: %q", output.String())
+				}
+				return
+			}
+			var got control.ChildRules
+			if err := json.Unmarshal(output.Bytes(), &got); err != nil {
+				t.Fatalf("parse rules output: %v", err)
+			}
+			if got.ChildID != childID || len(got.Apps) != 1 || got.Apps[0].ID != "writer" ||
+				!strings.Contains(output.String(), "\n  \"child_id\"") {
+				t.Errorf("rules output = %q, want indented JSON with the child's writer rule", output.String())
+			}
+		})
+	}
+}
+
 type testParentUsageClient struct {
-	login    func(context.Context, string) error
-	read     func(context.Context, string, time.Time) (usage.DailyUsage, error)
-	readWeek func(context.Context, string, string) ([]usage.DatedDailyUsage, error)
-	close    func()
+	login     func(context.Context, string) error
+	read      func(context.Context, string, time.Time) (usage.DailyUsage, error)
+	readWeek  func(context.Context, string, string) ([]usage.DatedDailyUsage, error)
+	readRules func(context.Context, string) (control.ChildRules, error)
+	close     func()
 }
 
 func (c *testParentUsageClient) Login(ctx context.Context, password string) error {
@@ -136,6 +204,10 @@ func (c *testParentUsageClient) DailyUsage(ctx context.Context, childID string, 
 
 func (c *testParentUsageClient) WeeklyUsage(ctx context.Context, childID, startDate string) ([]usage.DatedDailyUsage, error) {
 	return c.readWeek(ctx, childID, startDate)
+}
+
+func (c *testParentUsageClient) ChildRules(ctx context.Context, childID string) (control.ChildRules, error) {
+	return c.readRules(ctx, childID)
 }
 
 func (c *testParentUsageClient) Close() error {

@@ -25,6 +25,7 @@ type parentResponse struct {
 	Status string                  `json:"status"`
 	Usage  *usage.DailyUsage       `json:"usage,omitempty"`
 	Week   []usage.DatedDailyUsage `json:"week,omitempty"`
+	Rules  *control.ChildRules     `json:"rules,omitempty"`
 }
 
 type ParentClient struct {
@@ -141,6 +142,25 @@ func (c *ParentClient) exchange(ctx context.Context, request parentRequest) (par
 	return response, nil
 }
 
+// ChildRules requests the active rules for one child.
+func (c *ParentClient) ChildRules(ctx context.Context, childID string) (control.ChildRules, error) {
+	response, err := c.exchange(ctx, parentRequest{Action: "child_rules", ChildID: childID})
+	if err != nil {
+		return control.ChildRules{}, err
+	}
+	switch response.Status {
+	case "login_required":
+		return control.ChildRules{}, control.ErrParentLoginRequired
+	case "child_not_found":
+		return control.ChildRules{}, control.ErrChildRulesNotFound
+	case "ok":
+		if response.Rules != nil && response.Rules.ChildID == childID {
+			return *response.Rules, nil
+		}
+	}
+	return control.ChildRules{}, errors.New("parent child rules request failed")
+}
+
 func serveParentConnection(
 	ctx context.Context,
 	conn net.Conn,
@@ -241,6 +261,22 @@ func serveParentRequests(
 				response.Status = "usage_unavailable"
 			default:
 				response = parentResponse{Status: "ok", Week: week}
+			}
+		case "child_rules":
+			if request.ChildID == "" {
+				break
+			}
+
+			rules, err := session.ChildRules(request.ChildID)
+			switch {
+			case errors.Is(err, control.ErrParentLoginRequired):
+				response.Status = "login_required"
+			case errors.Is(err, control.ErrChildRulesNotFound):
+				response.Status = "child_not_found"
+			case err != nil:
+				response.Status = "rules_unavailable"
+			default:
+				response = parentResponse{Status: "ok", Rules: &rules}
 			}
 		}
 

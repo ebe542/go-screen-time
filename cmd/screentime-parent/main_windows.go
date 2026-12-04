@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -22,9 +23,10 @@ const defaultParentPipe = `\\.\pipe\go-screen-time-observations-parent`
 
 type parentUsageClient interface {
 	Login(context.Context, string) error
+	Close() error
 	DailyUsage(context.Context, string, time.Time) (usage.DailyUsage, error)
 	WeeklyUsage(context.Context, string, string) ([]usage.DatedDailyUsage, error)
-	Close() error
+	ChildRules(context.Context, string) (control.ChildRules, error)
 }
 
 func main() {
@@ -69,6 +71,7 @@ func runParentUsage(
 	date := flags.String("date", "", "local date in YYYY-MM-DD format")
 	pipeName := flags.String("pipe", defaultParentPipe, "local parent pipe name")
 	week := flags.Bool("week", false, "show seven days starting on the given date")
+	rules := flags.Bool("rules", false, "show the child's active rules as JSON")
 
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -79,9 +82,23 @@ func runParentUsage(
 	if flags.NArg() != 0 || strings.TrimSpace(*child) == "" {
 		return errors.New("provide a child SID with -child and no positional arguments")
 	}
-	day, err := time.ParseInLocation(time.DateOnly, *date, location)
-	if err != nil {
-		return errors.New("provide a valid local date with -date YYYY-MM-DD")
+	var day time.Time
+	if *rules {
+		var usageFlagSet bool
+		flags.Visit(func(f *flag.Flag) {
+			if f.Name == "week" || f.Name == "date" {
+				usageFlagSet = true
+			}
+		})
+		if usageFlagSet {
+			return errors.New("-rules cannot be combined with -week or -date")
+		}
+	} else {
+		parsedDay, err := time.ParseInLocation(time.DateOnly, *date, location)
+		if err != nil {
+			return errors.New("provide a valid local date with -date YYYY-MM-DD")
+		}
+		day = parsedDay
 	}
 
 	dialCtx, stopDial := context.WithTimeout(ctx, 5*time.Second)
@@ -114,6 +131,16 @@ func runParentUsage(
 			}
 		}
 		return nil
+	}
+
+	if *rules {
+		result, err := client.ChildRules(requestCtx, *child)
+		if err != nil {
+			return fmt.Errorf("read child rules: %w", err)
+		}
+		encoder := json.NewEncoder(output)
+		encoder.SetIndent("", "  ")
+		return encoder.Encode(result)
 	}
 
 	report, err := client.DailyUsage(requestCtx, *child, day)
