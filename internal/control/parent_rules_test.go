@@ -11,6 +11,47 @@ import (
 	"github.com/ebe542/go-screen-time/internal/policy"
 )
 
+func TestValidateAppLimitUpdate(t *testing.T) {
+	const childID = "S-1-5-21-100-200-300-1002"
+	const revision = "current-revision"
+	current := ChildRules{ChildID: childID, Revision: revision, Apps: []ChildAppRule{
+		{ID: "game", Policy: &ChildAppPolicy{}},
+		{ID: "writer"},
+	}}
+	for _, tt := range []struct {
+		name         string
+		childID      string
+		appID        string
+		revision     string
+		minutes      int64
+		want         time.Duration
+		wantError    bool
+		wantConflict bool
+	}{
+		{name: "positive limit", childID: childID, appID: "game", revision: revision, minutes: 25, want: 25 * time.Minute},
+		{name: "zero limit", childID: childID, appID: "game", revision: revision},
+		{name: "negative limit", childID: childID, appID: "game", revision: revision, minutes: -1, wantError: true},
+		{name: "duration overflow", childID: childID, appID: "game", revision: revision, minutes: (1<<63-1)/int64(time.Minute) + 1, wantError: true},
+		{name: "unknown app", childID: childID, appID: "unknown", revision: revision, wantError: true},
+		{name: "unrestricted app", childID: childID, appID: "writer", revision: revision, wantError: true},
+		{name: "missing app ID", childID: childID, revision: revision, wantError: true},
+		{name: "other child", childID: "other", appID: "game", revision: revision, wantError: true},
+		{name: "missing revision", childID: childID, appID: "game", wantError: true},
+		{name: "stale revision", childID: childID, appID: "game", revision: "previous-revision", wantError: true, wantConflict: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ValidateAppLimitUpdate(current, AppLimitUpdate{
+				ChildID: tt.childID, AppID: tt.appID,
+				LimitMinutes: tt.minutes, ExpectedRevision: tt.revision,
+			})
+			if got != tt.want || (err != nil) != tt.wantError || errors.Is(err, ErrChildRulesConflict) != tt.wantConflict {
+				t.Errorf("limit = %s, error = %v, want %s, error = %t and conflict = %t",
+					got, err, tt.want, tt.wantError, tt.wantConflict)
+			}
+		})
+	}
+}
+
 func TestParentSessionChildRulesReturnsEffectiveRules(t *testing.T) {
 	const parentSID = "S-1-5-21-100-200-300-1001"
 	const childSID = "S-1-5-21-100-200-300-1002"

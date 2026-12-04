@@ -14,11 +14,14 @@ import (
 )
 
 type parentRequest struct {
-	Action    string    `json:"action"`
-	Password  string    `json:"password,omitempty"`
-	ChildID   string    `json:"child_id,omitempty"`
-	Day       time.Time `json:"day,omitempty"`
-	StartDate string    `json:"start_date,omitempty"`
+	Action           string    `json:"action"`
+	Password         string    `json:"password,omitempty"`
+	ChildID          string    `json:"child_id,omitempty"`
+	Day              time.Time `json:"day,omitempty"`
+	StartDate        string    `json:"start_date,omitempty"`
+	AppID            string    `json:"app_id,omitempty"`
+	LimitMinutes     *int64    `json:"limit_minutes,omitempty"`
+	ExpectedRevision string    `json:"expected_revision,omitempty"`
 }
 
 type parentResponse struct {
@@ -161,6 +164,37 @@ func (c *ParentClient) ChildRules(ctx context.Context, childID string) (control.
 	return control.ChildRules{}, errors.New("parent child rules request failed")
 }
 
+// UpdateAppLimit changes one app limit and returns the updated child rules.
+func (c *ParentClient) UpdateAppLimit(
+	ctx context.Context,
+	update control.AppLimitUpdate,
+) (control.ChildRules, error) {
+	response, err := c.exchange(ctx, parentRequest{
+		Action:           "update_app_limit",
+		ChildID:          update.ChildID,
+		AppID:            update.AppID,
+		LimitMinutes:     &update.LimitMinutes,
+		ExpectedRevision: update.ExpectedRevision,
+	})
+	if err != nil {
+		return control.ChildRules{}, err
+	}
+
+	switch response.Status {
+	case "login_required":
+		return control.ChildRules{}, control.ErrParentLoginRequired
+	case "child_not_found":
+		return control.ChildRules{}, control.ErrChildRulesNotFound
+	case "rules_conflict":
+		return control.ChildRules{}, control.ErrChildRulesConflict
+	case "ok":
+		if response.Rules != nil && response.Rules.ChildID == update.ChildID {
+			return *response.Rules, nil
+		}
+	}
+	return control.ChildRules{}, errors.New("parent app limit update failed")
+}
+
 func serveParentConnection(
 	ctx context.Context,
 	conn net.Conn,
@@ -273,6 +307,30 @@ func serveParentRequests(
 				response.Status = "login_required"
 			case errors.Is(err, control.ErrChildRulesNotFound):
 				response.Status = "child_not_found"
+			case err != nil:
+				response.Status = "rules_unavailable"
+			default:
+				response = parentResponse{Status: "ok", Rules: &rules}
+			}
+		case "update_app_limit":
+			if request.ChildID == "" || request.AppID == "" ||
+				request.ExpectedRevision == "" || request.LimitMinutes == nil {
+				break
+			}
+
+			rules, err := session.UpdateAppLimit(control.AppLimitUpdate{
+				ChildID:          request.ChildID,
+				AppID:            request.AppID,
+				LimitMinutes:     *request.LimitMinutes,
+				ExpectedRevision: request.ExpectedRevision,
+			})
+			switch {
+			case errors.Is(err, control.ErrParentLoginRequired):
+				response.Status = "login_required"
+			case errors.Is(err, control.ErrChildRulesNotFound):
+				response.Status = "child_not_found"
+			case errors.Is(err, control.ErrChildRulesConflict):
+				response.Status = "rules_conflict"
 			case err != nil:
 				response.Status = "rules_unavailable"
 			default:

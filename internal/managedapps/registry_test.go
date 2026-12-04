@@ -8,6 +8,57 @@ import (
 	"github.com/ebe542/go-screen-time/internal/policy"
 )
 
+func TestRegistryWithAppLimitOverrides(t *testing.T) {
+	const writerPath = `C:\School\writer.exe`
+	base, err := NewRegistry([]ChildProfile{
+		{SID: childASID, Apps: []App{
+			{ID: "game", ExecutablePaths: []string{gamePath, launcherPath}, Policy: &policy.AppAccessPolicy{
+				AppLimit: &policy.AppDailyLimit{Limit: 30 * time.Minute},
+			}},
+			{ID: "writer", ExecutablePaths: []string{writerPath}},
+		}},
+		{SID: childBSID, Apps: []App{{ID: "game", ExecutablePaths: []string{gamePath}, Policy: &policy.AppAccessPolicy{
+			AppLimit: &policy.AppDailyLimit{Limit: time.Hour},
+		}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	active, err := base.WithAppLimitOverrides([]policy.AppLimitOverride{
+		{ChildID: childASID, AppID: "game", Limit: 0},
+		{ChildID: childASID, AppID: "removed", Limit: time.Minute},
+		{ChildID: childASID, AppID: "writer", Limit: time.Minute},
+		{ChildID: unknownSID, AppID: "game", Limit: time.Minute},
+	})
+	if err != nil {
+		t.Fatalf("apply saved overrides: %v", err)
+	}
+	for _, tt := range []struct {
+		registry   *Registry
+		sid        string
+		executable string
+		want       time.Duration
+	}{
+		{base, childASID, gamePath, 30 * time.Minute},
+		{active, childASID, gamePath, 0},
+		{active, childASID, launcherPath, 0},
+		{active, childBSID, gamePath, time.Hour},
+	} {
+		assignment, ok := tt.registry.Match(tt.sid, tt.executable)
+		if !ok || assignment.Policy == nil || assignment.Policy.AppLimit == nil || assignment.Policy.AppLimit.Limit != tt.want {
+			t.Errorf("match %q/%q = %+v, want limit %s", tt.sid, tt.executable, assignment, tt.want)
+		}
+	}
+	profile, found := active.Profile(childASID)
+	if !found || len(profile.Apps) != 2 {
+		t.Fatalf("active profile = %+v, want two apps", profile)
+	}
+	game, writer := profile.Apps[0], profile.Apps[1]
+	if game.Policy == nil || game.Policy.AppLimit == nil || game.Policy.AppLimit.Limit != 0 || writer.Policy != nil {
+		t.Errorf("active profile = %+v, want overridden game and unrestricted writer", profile)
+	}
+}
+
 func TestRegistryProfileReturnsActiveRulesForOneChild(t *testing.T) {
 	const writerPath = `C:\School\writer.exe`
 	breakRule := policy.BreakRule{After: 45 * time.Minute, Duration: 10 * time.Minute}

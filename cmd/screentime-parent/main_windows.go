@@ -27,6 +27,7 @@ type parentUsageClient interface {
 	DailyUsage(context.Context, string, time.Time) (usage.DailyUsage, error)
 	WeeklyUsage(context.Context, string, string) ([]usage.DatedDailyUsage, error)
 	ChildRules(context.Context, string) (control.ChildRules, error)
+	UpdateAppLimit(context.Context, control.AppLimitUpdate) (control.ChildRules, error)
 }
 
 func main() {
@@ -72,6 +73,10 @@ func runParentUsage(
 	pipeName := flags.String("pipe", defaultParentPipe, "local parent pipe name")
 	week := flags.Bool("week", false, "show seven days starting on the given date")
 	rules := flags.Bool("rules", false, "show the child's active rules as JSON")
+	setAppLimit := flags.Bool("set-app-limit", false, "change the daily limit of one app")
+	appID := flags.String("app", "", "app ID for -set-app-limit")
+	minutes := flags.Int64("minutes", -1, "new daily limit in minutes")
+	revision := flags.String("revision", "", "current revision from -rules")
 
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -82,18 +87,32 @@ func runParentUsage(
 	if flags.NArg() != 0 || strings.TrimSpace(*child) == "" {
 		return errors.New("provide a child SID with -child and no positional arguments")
 	}
+	var usageFlagSet, updateFlagSet bool
+	flags.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "week", "date":
+			usageFlagSet = true
+		case "app", "minutes", "revision":
+			updateFlagSet = true
+		}
+	})
+
 	var day time.Time
-	if *rules {
-		var usageFlagSet bool
-		flags.Visit(func(f *flag.Flag) {
-			if f.Name == "week" || f.Name == "date" {
-				usageFlagSet = true
-			}
-		})
+	switch {
+	case *setAppLimit:
+		if *rules || usageFlagSet {
+			return errors.New("-set-app-limit cannot be combined with -rules, -week or -date")
+		}
+		if strings.TrimSpace(*appID) == "" || *minutes < 0 || strings.TrimSpace(*revision) == "" {
+			return errors.New("-set-app-limit requires -app, -minutes (zero or more), and -revision")
+		}
+	case updateFlagSet:
+		return errors.New("-app, -minutes and -revision require -set-app-limit")
+	case *rules:
 		if usageFlagSet {
 			return errors.New("-rules cannot be combined with -week or -date")
 		}
-	} else {
+	default:
 		parsedDay, err := time.ParseInLocation(time.DateOnly, *date, location)
 		if err != nil {
 			return errors.New("provide a valid local date with -date YYYY-MM-DD")
@@ -133,14 +152,28 @@ func runParentUsage(
 		return nil
 	}
 
+	if *setAppLimit {
+		result, err := client.UpdateAppLimit(requestCtx, control.AppLimitUpdate{
+			ChildID:          *child,
+			AppID:            *appID,
+			LimitMinutes:     *minutes,
+			ExpectedRevision: *revision,
+		})
+		if errors.Is(err, control.ErrChildRulesConflict) {
+			return fmt.Errorf("%w; run -rules to get the current revision", err)
+		}
+		if err != nil {
+			return fmt.Errorf("update app limit: %w", err)
+		}
+		return printChildRules(output, result)
+	}
+
 	if *rules {
 		result, err := client.ChildRules(requestCtx, *child)
 		if err != nil {
 			return fmt.Errorf("read child rules: %w", err)
 		}
-		encoder := json.NewEncoder(output)
-		encoder.SetIndent("", "  ")
-		return encoder.Encode(result)
+		return printChildRules(output, result)
 	}
 
 	report, err := client.DailyUsage(requestCtx, *child, day)
@@ -148,6 +181,12 @@ func runParentUsage(
 		return fmt.Errorf("read daily usage: %w", err)
 	}
 	return printDailyUsage(output, day.Format(time.DateOnly), report)
+}
+
+func printChildRules(output io.Writer, rules control.ChildRules) error {
+	encoder := json.NewEncoder(output)
+	encoder.SetIndent("", "  ")
+	return encoder.Encode(rules)
 }
 
 func readParentPassword(prompt string) (string, error) {

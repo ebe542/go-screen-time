@@ -19,11 +19,11 @@ type Store interface {
 
 // Controller processes an ordered stream of session observations.
 type Controller struct {
-	registry *managedapps.Registry
-	store    Store
-	tracker  *tracking.Tracker
-	lastAt   time.Time
-	warnings WarningTracker
+	activeRules *ActiveChildRules
+	store       Store
+	tracker     *tracking.Tracker
+	lastAt      time.Time
+	warnings    WarningTracker
 }
 
 // NewController creates a controller and restores configured break states.
@@ -32,6 +32,11 @@ func NewController(
 	store Store,
 	maxGap time.Duration,
 ) (*Controller, error) {
+	return NewControllerWithActiveRules(NewActiveChildRules(registry, nil), store, maxGap)
+}
+
+func NewControllerWithActiveRules(activeRules *ActiveChildRules, store Store, maxGap time.Duration) (*Controller, error) {
+	registry := activeRules.Registry()
 	tracker := tracking.NewPersistentTracker(registry, store, maxGap)
 	for childID, rule := range registry.BreakRules() {
 		tracker.SetBreakRule(childID, rule)
@@ -40,18 +45,20 @@ func NewController(
 		}
 	}
 
-	return &Controller{registry: registry, store: store, tracker: tracker}, nil
+	return &Controller{activeRules: activeRules, store: store, tracker: tracker}, nil
 }
 
 // Process records the preceding interval and evaluates the current app.
 // Observations without a foreground app produce no access decision.
-func (c *Controller) Process(
-	observation tracking.Observation,
-) (managedapps.AccessDecision, error) {
+func (c *Controller) Process(observation tracking.Observation) (managedapps.AccessDecision, error) {
+	return c.process(observation, c.activeRules.Registry())
+}
+
+func (c *Controller) process(observation tracking.Observation, registry *managedapps.Registry) (managedapps.AccessDecision, error) {
 	if observation.At.Before(c.lastAt) {
 		return "", nil
 	}
-	if err := c.tracker.Observe(observation); err != nil {
+	if err := c.tracker.ObserveWithRegistry(observation, registry); err != nil {
 		return "", err
 	}
 	c.lastAt = observation.At
@@ -61,7 +68,7 @@ func (c *Controller) Process(
 	}
 
 	state := c.tracker.BreakState(observation.SID)
-	return c.registry.EvaluateAccess(
+	return registry.EvaluateAccess(
 		c.store,
 		observation.SID,
 		observation.ExecutablePath,
@@ -79,13 +86,14 @@ type Decision struct {
 // ProcessWithWarning processes the observation and predicts upcoming limits
 // for an allowed, time-limited app.
 func (c *Controller) ProcessWithWarning(observation tracking.Observation) (Decision, error) {
-	access, err := c.Process(observation)
+	registry := c.activeRules.Registry()
+	access, err := c.process(observation, registry)
 	result := Decision{Access: access}
 	if err != nil || access != managedapps.AccessAllowed {
 		return result, err
 	}
 
-	assignment, found := c.registry.Match(observation.SID, observation.ExecutablePath)
+	assignment, found := registry.Match(observation.SID, observation.ExecutablePath)
 	if !found || assignment.Policy == nil {
 		return result, nil
 	}

@@ -58,6 +58,28 @@ func TestControllerBooksBeforeDecidingAccessAndRestoresBreak(t *testing.T) {
 	assertControllerDecision(t, controller, 55, gameB, managedapps.AccessAllowed)
 }
 
+func TestControllerUsesUpdatedAppLimitOnNextObservation(t *testing.T) {
+	store := openControllerStore(t, filepath.Join(t.TempDir(), "usage.db"))
+	t.Cleanup(func() { _ = store.Close() })
+	active := NewActiveChildRules(testControllerConfig(t), store.SaveAppLimitOverride)
+	controller, err := NewControllerWithActiveRules(active, store, time.Hour)
+	if err != nil {
+		t.Fatalf("create controller: %v", err)
+	}
+	assertControllerDecision(t, controller, 0, gameA, managedapps.AccessAllowed)
+	rules, err := active.ChildRules(childSID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := active.UpdateAppLimit(AppLimitUpdate{
+		ChildID: childSID, AppID: "game-a", LimitMinutes: 0, ExpectedRevision: rules.Revision,
+	}); err != nil {
+		t.Fatalf("update active app limit: %v", err)
+	}
+	assertControllerDecision(t, controller, 1, gameA, managedapps.AccessBlocked)
+	assertControllerDecision(t, controller, 1, gameB, managedapps.AccessAllowed)
+}
+
 func TestControllerSkipsAccessCheckWhenUsageBookingFails(t *testing.T) {
 	registry := testControllerConfig(t)
 	ledger := openControllerStore(t, filepath.Join(t.TempDir(), "usage.db"))

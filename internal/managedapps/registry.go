@@ -135,6 +135,41 @@ func (r *Registry) Profile(sid string) (ChildProfile, bool) {
 	return cloneChildProfile(profile), true
 }
 
+// WithAppLimitOverrides builds a registry with the applicable saved app limits.
+func (r *Registry) WithAppLimitOverrides(overrides []policy.AppLimitOverride) (*Registry, error) {
+	if len(overrides) == 0 {
+		return r, nil
+	}
+
+	type appKey struct {
+		childID string
+		appID   string
+	}
+	limits := make(map[appKey]policy.AppDailyLimit, len(overrides))
+	for _, override := range overrides {
+		limits[appKey{childID: override.ChildID, appID: override.AppID}] =
+			policy.AppDailyLimit{Limit: override.Limit}
+	}
+
+	profiles := make([]ChildProfile, 0, len(r.profiles))
+	for _, saved := range r.profiles {
+		profile := cloneChildProfile(saved)
+		for i := range profile.Apps {
+			app := &profile.Apps[i]
+			limit, found := limits[appKey{childID: profile.SID, appID: app.ID}]
+			if !found || app.Policy == nil {
+				continue
+			}
+			if limit.Limit < 0 {
+				return nil, fmt.Errorf("negative limit override for child %q and app %q", profile.SID, app.ID)
+			}
+			app.Policy.AppLimit = &limit
+		}
+		profiles = append(profiles, profile)
+	}
+	return NewRegistry(profiles)
+}
+
 func cloneChildProfile(profile ChildProfile) ChildProfile {
 	profile.Apps = slices.Clone(profile.Apps)
 	for i := range profile.Apps {

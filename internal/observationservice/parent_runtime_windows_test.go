@@ -22,7 +22,7 @@ import (
 	"github.com/ebe542/go-screen-time/internal/usage"
 )
 
-func TestRunWithParentPipeReturnsWeeklyUsageAndChildRules(t *testing.T) {
+func TestRunWithParentPipeReturnsWeeklyUsageAndUpdatesChildRules(t *testing.T) {
 	const password = "test parent password"
 	const childID = "S-1-5-21-100-200-300-1200"
 	const appID = "writer"
@@ -32,7 +32,10 @@ func TestRunWithParentPipeReturnsWeeklyUsageAndChildRules(t *testing.T) {
 		t.Fatal(err)
 	}
 	sid, _ := testWindowsIdentity(t)
-	config := fmt.Sprintf(`{"children":[{"sid":%q,"apps":[{"id":%q,"executable_paths":[%q]}]}],"parents":{"allowed_sids":[%q],"password_verifier":%q}}`,
+	config := fmt.Sprintf(`{"children":[{"sid":%q,"daily_budget":{"weekday_minutes":30,"weekend_minutes":30},"apps":[
+		{"id":%q,"executable_paths":[%q]},
+		{"id":"game","executable_paths":["C:\\Games\\game.exe"],"policy":{"app_limit_minutes":10}}
+	]}],"parents":{"allowed_sids":[%q],"password_verifier":%q}}`,
 		childID, appID, writerPath, sid, verifier)
 	configPath, dbPath, pipeName, parentPipeName := parentRuntimePaths(t, config)
 	location := time.FixedZone("policy", 3600)
@@ -43,7 +46,8 @@ func TestRunWithParentPipeReturnsWeeklyUsageAndChildRules(t *testing.T) {
 	}
 	start := first.Add(30 * time.Minute)
 	recordErr := ledger.RecordAppUsageWithGrants(childID, appID, start, start.Add(3*time.Minute), policy.AppAccessPolicy{})
-	if err := errors.Join(recordErr, ledger.Close()); err != nil {
+	overrideErr := ledger.SaveAppLimitOverride(childID, "game", 0)
+	if err := errors.Join(recordErr, overrideErr, ledger.Close()); err != nil {
 		t.Fatalf("seed usage database: %v", err)
 	}
 
@@ -88,7 +92,7 @@ func TestRunWithParentPipeReturnsWeeklyUsageAndChildRules(t *testing.T) {
 		Week   []usage.DatedDailyUsage `json:"week"`
 		Rules  *control.ChildRules     `json:"rules"`
 	}
-	exchange := func(request map[string]string) response {
+	exchange := func(request any) response {
 		t.Helper()
 		payload, err := json.Marshal(request)
 		if err != nil {
@@ -121,13 +125,49 @@ func TestRunWithParentPipeReturnsWeeklyUsageAndChildRules(t *testing.T) {
 	if got := exchange(readRules); got.Status != "login_required" || got.Rules != nil {
 		t.Errorf("rules before login = %+v, want login required and no rules", got)
 	}
+	update := map[string]any{
+		"action": "update_app_limit", "child_id": childID, "app_id": "game",
+		"limit_minutes": 5, "expected_revision": "unknown",
+	}
+	if got := exchange(update); got.Status != "login_required" || got.Rules != nil {
+		t.Errorf("update before login = %+v, want login required and no rules", got)
+	}
 	if got := exchange(map[string]string{"action": "login", "password": password}); got.Status != "ok" {
 		t.Fatalf("parent login returned %q", got.Status)
 	}
-	if got := exchange(readRules); got.Status != "ok" || got.Rules == nil || got.Rules.ChildID != childID || len(got.Rules.Apps) != 1 {
-		t.Errorf("child rules = %+v, want one configured app", got)
-	} else if app := got.Rules.Apps[0]; app.ID != appID || app.Policy != nil || len(app.ExecutablePaths) != 1 || app.ExecutablePaths[0] != writerPath {
-		t.Errorf("child app = %+v, want unrestricted writer at %q", app, writerPath)
+	current := exchange(readRules)
+	if current.Status != "ok" || current.Rules == nil || current.Rules.ChildID != childID || len(current.Rules.Apps) != 2 {
+		t.Fatalf("child rules = %+v, want two configured apps", current)
+	} else {
+		writer, game := current.Rules.Apps[0], current.Rules.Apps[1]
+		if writer.ID != appID || writer.Policy != nil || len(writer.ExecutablePaths) != 1 || writer.ExecutablePaths[0] != writerPath {
+			t.Errorf("child app = %+v, want unrestricted writer at %q", writer, writerPath)
+		}
+		if game.ID != "game" || game.Policy == nil || game.Policy.AppLimitMinutes == nil || *game.Policy.AppLimitMinutes != 0 {
+			t.Errorf("game policy = %+v, want the stored zero-minute override", game.Policy)
+		}
+	}
+	update["expected_revision"] = current.Rules.Revision
+	missingLimit := map[string]any{
+		"action": "update_app_limit", "child_id": childID, "app_id": "game",
+		"expected_revision": current.Rules.Revision,
+	}
+	if got := exchange(missingLimit); got.Status != "invalid_request" || got.Rules != nil {
+		t.Errorf("update without a limit = %+v, want invalid request and no rules", got)
+	}
+	updated := exchange(update)
+	if updated.Status != "ok" || updated.Rules == nil || updated.Rules.Revision == "" ||
+		updated.Rules.Revision == current.Rules.Revision {
+		t.Fatalf("update response = %+v, want updated rules and a new revision", updated)
+	}
+	if got := exchange(readRules); got.Status != "ok" || got.Rules == nil ||
+		got.Rules.Revision != updated.Rules.Revision || len(got.Rules.Apps) != 2 ||
+		got.Rules.Apps[1].Policy == nil || got.Rules.Apps[1].Policy.AppLimitMinutes == nil ||
+		*got.Rules.Apps[1].Policy.AppLimitMinutes != 5 {
+		t.Errorf("rules after update = %+v, want the new five-minute limit", got)
+	}
+	if got := exchange(update); got.Status != "rules_conflict" || got.Rules != nil {
+		t.Errorf("stale update = %+v, want revision conflict and no rules", got)
 	}
 	if got := exchange(map[string]string{"action": "child_rules", "child_id": "unknown"}); got.Status != "child_not_found" || got.Rules != nil {
 		t.Errorf("unknown child rules = %+v, want child not found and no rules", got)

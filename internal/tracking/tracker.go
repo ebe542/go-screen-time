@@ -60,8 +60,12 @@ func NewTracker(
 	return &Tracker{registry: registry, store: store, maxGap: maxGap}
 }
 
-// Observe books the previous foreground interval and records the new state.
 func (t *Tracker) Observe(observation Observation) error {
+	return t.ObserveWithRegistry(observation, t.registry)
+}
+
+// ObserveWithRegistry books the previous interval and resolves the new foreground app.
+func (t *Tracker) ObserveWithRegistry(observation Observation, registry *managedapps.Registry) error {
 	if observation.At.Before(t.lastAt) {
 		return nil
 	}
@@ -83,7 +87,7 @@ func (t *Tracker) Observe(observation Observation) error {
 
 	var next managedapps.Assignment
 	if observation.State == ObservationForeground {
-		next, _ = t.registry.Match(observation.SID, observation.ExecutablePath)
+		next, _ = registry.Match(observation.SID, observation.ExecutablePath)
 	}
 
 	switch {

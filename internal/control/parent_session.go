@@ -77,10 +77,11 @@ func (s *ParentSession) WeeklyUsage(childID, startDate string) ([]usage.DatedDai
 
 // ParentUsageReports provides access to recorded usage in the policy time zone.
 type ParentUsageReports struct {
-	location    *time.Location
-	readDaily   func(string, time.Time) (usage.DailyUsage, error)
-	readWeekly  func(string, time.Time) ([]usage.DatedDailyUsage, error)
-	readProfile func(string) (managedapps.ChildProfile, bool)
+	location       *time.Location
+	readDaily      func(string, time.Time) (usage.DailyUsage, error)
+	readWeekly     func(string, time.Time) ([]usage.DatedDailyUsage, error)
+	readProfile    func(string) (managedapps.ChildProfile, bool)
+	updateAppLimit func(AppLimitUpdate) (ChildRules, error)
 }
 
 // NewParentUsageReports configures the readers for parent usage reports.
@@ -102,4 +103,23 @@ func (r ParentUsageReports) WithChildProfiles(
 ) ParentUsageReports {
 	r.readProfile = read
 	return r
+}
+
+// WithAppLimitUpdates adds the service operation for writing app limits.
+func (r ParentUsageReports) WithAppLimitUpdates(
+	update func(AppLimitUpdate) (ChildRules, error),
+) ParentUsageReports {
+	r.updateAppLimit = update
+	return r
+}
+
+// UpdateAppLimit changes an app limit after a successful parent login.
+func (s *ParentSession) UpdateAppLimit(update AppLimitUpdate) (ChildRules, error) {
+	if !s.authenticated {
+		return ChildRules{}, ErrParentLoginRequired
+	}
+	if s.reports.updateAppLimit == nil {
+		return ChildRules{}, errors.New("app limit updates unavailable")
+	}
+	return s.reports.updateAppLimit(update)
 }

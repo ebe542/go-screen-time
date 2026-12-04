@@ -11,6 +11,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/ebe542/go-screen-time/internal/control"
+	"github.com/ebe542/go-screen-time/internal/managedapps"
 	"github.com/ebe542/go-screen-time/internal/observationpipe"
 	"github.com/ebe542/go-screen-time/internal/storage/sqlite"
 )
@@ -55,7 +56,17 @@ func RunWithParentPipe(
 	}
 	defer store.Close()
 
-	controller, err := control.NewController(registry, store, maximumObservationGap)
+	overrides, err := store.AppLimitOverrides()
+	if err != nil {
+		return fmt.Errorf("load saved app limits: %w", err)
+	}
+	registry, err = registry.WithAppLimitOverrides(overrides)
+	if err != nil {
+		return fmt.Errorf("apply saved app limits: %w", err)
+	}
+
+	activeRules := control.NewActiveChildRules(registry, store.SaveAppLimitOverride)
+	controller, err := control.NewControllerWithActiveRules(activeRules, store, maximumObservationGap)
 	if err != nil {
 		return fmt.Errorf("start access controller: %w", err)
 	}
@@ -91,7 +102,11 @@ func RunWithParentPipe(
 	go func() {
 		done <- Serve(runCtx, listener, intake, activeConsoleSession, time.Now, report)
 	}()
-	reports := control.NewParentUsageReports(location, store.DailyUsage, store.WeeklyUsage).WithChildProfiles(registry.Profile)
+	reports := control.NewParentUsageReports(location, store.DailyUsage, store.WeeklyUsage).
+		WithChildProfiles(func(sid string) (managedapps.ChildProfile, bool) {
+			return activeRules.Registry().Profile(sid)
+		}).
+		WithAppLimitUpdates(activeRules.UpdateAppLimit)
 	go func() {
 		done <- serveParentPipe(runCtx, parentListener, parentLogin, reports)
 	}()

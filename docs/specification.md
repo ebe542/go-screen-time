@@ -438,11 +438,21 @@ Use `-rules` with the child SID to print the child's active rules as formatted J
 go run ./cmd/screentime-parent -child '<child Windows SID>' -rules
 ```
 
+To change the daily limit of an app with an existing time policy, first run `-rules` and copy the current `revision` value. Then specify the app ID, the new limit in whole minutes, and that revision.
+
+```powershell
+go run ./cmd/screentime-parent -child '<child Windows SID>' -set-app-limit -app writer-smoke -minutes 15 -revision '<revision from -rules>'
+```
+
+The service saves the override in SQLite and returns the updated rules and their revision. The override takes effect on subsequent observations and survives a service restart. A limit of zero minutes is valid. If the rules changed after the revision was read, the update returns a conflict. Run `-rules` again and review the current limits before resubmitting. The JSON profile remains the base configuration.
+
 The client verifies the running service before prompting for the password. The default parent pipe is `\\.\pipe\go-screen-time-observations-parent`. If the service uses a custom observation pipe, add `-pipe` to the client command and use the service's pipe name with `-parent` appended.
 
 On 2026-12-02, the developer confirmed that the registered service returned `Total: 0s` with a fresh database. After running the session helper under the child account and using LibreOffice Writer, the same parent query reported `1m6.3989596s` in total and under `writer-smoke`.
 
 The developer also confirmed the weekly report against the registered service. The report covered December 2 through 8, 2026, and showed recorded `writer-smoke` usage on December 2 and 3. The other five dates showed `Total: 0s`.
+
+On 2026-12-04, the developer changed the `writer-smoke` app limit from 10 to 15 minutes using the parent CLI. A fresh rules query after restarting the registered service still showed 15 minutes and the same updated revision.
 
 ## Acceptance criteria
 
