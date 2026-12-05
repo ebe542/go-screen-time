@@ -56,6 +56,15 @@ func RunWithParentPipe(
 	}
 	defer store.Close()
 
+	storedApps, err := store.AppRules()
+	if err != nil {
+		return fmt.Errorf("load saved app rules: %w", err)
+	}
+	registry, err = control.LoadStoredChildAppRules(registry, storedApps)
+	if err != nil {
+		return fmt.Errorf("apply saved app rules: %w", err)
+	}
+
 	overrides, err := store.AppLimitOverrides()
 	if err != nil {
 		return fmt.Errorf("load saved app limits: %w", err)
@@ -107,7 +116,11 @@ func RunWithParentPipe(
 			return activeRules.Registry().Profile(sid)
 		}).
 		WithAppLimitUpdates(activeRules.UpdateAppLimit).
-		WithAppLimitResets(activeRules.ResetAppLimit)
+		WithAppLimitResets(activeRules.ResetAppLimit).
+		WithChildAppRuleCreation(
+			func(request control.ChildAppRuleCreate) (control.ChildRules, error) {
+				return activeRules.CreateChildAppRule(request, store.InsertAppRule)
+			})
 	go func() {
 		done <- serveParentPipe(runCtx, parentListener, parentLogin, reports)
 	}()

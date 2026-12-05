@@ -13,9 +13,10 @@ import (
 
 // ChildProfile lists the managed apps for a Windows account.
 type ChildProfile struct {
-	SID       string
-	Apps      []App
-	BreakRule policy.BreakRule
+	SID         string
+	Apps        []App
+	BreakRule   policy.BreakRule
+	DailyBudget *policy.DailyBudget
 }
 
 // App groups executable paths that share a stable ID and an access policy.
@@ -170,7 +171,28 @@ func (r *Registry) WithAppLimitOverrides(overrides []policy.AppLimitOverride) (*
 	return NewRegistry(profiles)
 }
 
+// WithChildProfile replaces one existing profile and rebuilds the registry.
+func (r *Registry) WithChildProfile(profile ChildProfile) (*Registry, error) {
+	if _, found := r.profiles[profile.SID]; !found {
+		return nil, fmt.Errorf("unknown child profile %q", profile.SID)
+	}
+
+	profiles := make([]ChildProfile, 0, len(r.profiles))
+	for sid, existing := range r.profiles {
+		if sid == profile.SID {
+			existing = profile
+		}
+		profiles = append(profiles, existing)
+	}
+	return NewRegistry(profiles)
+}
+
 func cloneChildProfile(profile ChildProfile) ChildProfile {
+	if profile.DailyBudget != nil {
+		budget := *profile.DailyBudget
+		profile.DailyBudget = &budget
+	}
+
 	profile.Apps = slices.Clone(profile.Apps)
 	for i := range profile.Apps {
 		app := &profile.Apps[i]

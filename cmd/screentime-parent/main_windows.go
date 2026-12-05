@@ -29,6 +29,7 @@ type parentUsageClient interface {
 	ChildRules(context.Context, string) (control.ChildRules, error)
 	UpdateAppLimit(context.Context, control.AppLimitUpdate) (control.ChildRules, error)
 	ResetAppLimit(context.Context, control.AppLimitReset) (control.ChildRules, error)
+	CreateChildAppRule(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error)
 }
 
 func main() {
@@ -59,6 +60,29 @@ func main() {
 	}
 }
 
+func readAppRuleFile(path string) (control.AppRuleInput, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return control.AppRuleInput{}, err
+	}
+	defer file.Close()
+
+	decoder := json.NewDecoder(file)
+	decoder.DisallowUnknownFields()
+
+	var input *control.AppRuleInput
+	if err := decoder.Decode(&input); err != nil {
+		return control.AppRuleInput{}, err
+	}
+	if input == nil {
+		return control.AppRuleInput{}, errors.New("expected an app rule object")
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		return control.AppRuleInput{}, errors.New("expected exactly one app rule object")
+	}
+	return *input, nil
+}
+
 func runParentUsage(
 	ctx context.Context,
 	args []string,
@@ -79,6 +103,7 @@ func runParentUsage(
 	minutes := flags.Int64("minutes", -1, "new daily limit in minutes")
 	revision := flags.String("revision", "", "current revision from -rules")
 	resetAppLimit := flags.Bool("reset-app-limit", false, "restore the configured daily limit of one app")
+	createPath := flags.String("create-app-rule", "", "add an app rule from a JSON file")
 
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -89,21 +114,40 @@ func runParentUsage(
 	if flags.NArg() != 0 || strings.TrimSpace(*child) == "" {
 		return errors.New("provide a child SID with -child and no positional arguments")
 	}
-	var usageFlagSet, updateFlagSet, minutesFlagSet bool
+	var usageFlagSet, updateFlagSet, minutesFlagSet, createFlagSet, appFlagSet bool
 	flags.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "week", "date":
 			usageFlagSet = true
-		case "app", "revision":
+		case "app":
 			updateFlagSet = true
+			appFlagSet = true
 		case "minutes":
 			updateFlagSet = true
 			minutesFlagSet = true
+		case "revision":
+			updateFlagSet = true
+		case "create-app-rule":
+			createFlagSet = true
 		}
 	})
 
 	var day time.Time
+	var newApp control.AppRuleInput
+
 	switch {
+	case createFlagSet:
+		if *rules || *setAppLimit || *resetAppLimit || usageFlagSet || appFlagSet || minutesFlagSet {
+			return errors.New("-create-app-rule cannot be combined with other operations, -app or -minutes")
+		}
+		if strings.TrimSpace(*createPath) == "" || strings.TrimSpace(*revision) == "" {
+			return errors.New("-create-app-rule requires a JSON file and -revision")
+		}
+		input, err := readAppRuleFile(*createPath)
+		if err != nil {
+			return fmt.Errorf("read app rule file: %w", err)
+		}
+		newApp = input
 	case *resetAppLimit:
 		if *setAppLimit || *rules || usageFlagSet || minutesFlagSet {
 			return errors.New("-reset-app-limit cannot be combined with -set-app-limit, -rules, -week, -date or -minutes")
@@ -149,6 +193,21 @@ func runParentUsage(
 	defer stopRequest()
 	if err := client.Login(requestCtx, password); err != nil {
 		return fmt.Errorf("authenticate parent: %w", err)
+	}
+
+	if createFlagSet {
+		result, err := client.CreateChildAppRule(requestCtx, control.ChildAppRuleCreate{
+			ChildID:          *child,
+			ExpectedRevision: *revision,
+			App:              newApp,
+		})
+		if errors.Is(err, control.ErrChildRulesConflict) {
+			return fmt.Errorf("%w; run -rules to get the current revision", err)
+		}
+		if err != nil {
+			return fmt.Errorf("create app rule: %w", err)
+		}
+		return printChildRules(output, result)
 	}
 
 	if *week {

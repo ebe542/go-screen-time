@@ -267,6 +267,17 @@ Start-Service -Name GoScreenTime -ErrorAction Stop
 Get-Service -Name GoScreenTime
 ```
 
+### Reusable Windows smoke test profiles
+
+Use the [app limit profile](smoke-profile-limit.json) to test a warning and close request after one minute of foreground use. Use the [break profile](smoke-profile-break.json) to test a one-minute break after one minute of use. Its five-minute app limit leaves time to resume after the break. Both profiles have all-day windows and include an unrestricted school app.
+
+Copy the chosen template to a test configuration outside the repository. Replace the SID placeholder and both example executable paths with the actual values for the test account and apps. Use the executable that owns each foreground window. To test the parent CLI, also add the `parents` block from the [parent setup instructions](#parent-cli-setup-and-windows-smoke-test).
+
+Point the registered test service to the copied profile and a fresh SQLite filename in its protected database directory. Use a different filename for each independent run so earlier usage, breaks, and overrides cannot affect it. Start the service and helper as described in the [Windows installation instructions](#install-and-run-the-windows-service).
+
+- **App limit.** Keep the timed app in the foreground until the warning appears and the helper requests closure. Reopen it and confirm the limit still applies. Open the school app and confirm that it remains usable.
+- **Break.** Keep the timed app in the foreground until the break starts. Confirm that the school app stays usable during the break. After the break has elapsed, reopen the timed app and confirm that it is available again.
+
 ### Registered Windows service smoke test
 
 Use a profile with one time-limited application and leave it in the foreground under the child account for at least 70 seconds. Stop the helper, then use `Stop-Service -Name GoScreenTime` from administrator PowerShell and verify `Stopped` with `Get-Service`. Restart the service to check that it returns to `Running`.
@@ -438,6 +449,23 @@ Use `-rules` with the child SID to print the child's active rules as formatted J
 go run ./cmd/screentime-parent -child '<child Windows SID>' -rules
 ```
 
+To add an app, run `-rules` and copy the current `revision`. Save a single app object in `app-rule.json` using UTF-8. Choose a new app ID and replace the example path with an absolute executable path that is unused in the child's profile.
+
+```json
+{
+  "id": "extra-school-app",
+  "executable_paths": ["C:\\Path\\To\\SchoolApp.exe"]
+}
+```
+
+The example adds an unrestricted app. For a time-limited app, include the `policy` object from the [profile reference](#console-service-configuration). The child must already have a shared daily budget. The optional `app_limit_minutes` becomes the new app's base limit.
+
+```powershell
+go run ./cmd/screentime-parent -child '<child Windows SID>' -create-app-rule '.\app-rule.json' -revision '<revision from -rules>'
+```
+
+The service saves the app in SQLite and returns the updated rules and their revision. A stale revision must be refreshed with `-rules` before retrying. To check persistence, restart the registered service and run `-rules` again. The new app and the revised rule set should still be present.
+
 To change the daily limit of an app with an existing time policy, first run `-rules` and copy the current `revision` value. Then specify the app ID, the new limit in whole minutes, and that revision.
 
 ```powershell
@@ -463,6 +491,8 @@ The developer also confirmed the weekly report against the registered service. T
 On 2026-12-04, the developer changed the `writer-smoke` app limit from 10 to 15 minutes using the parent CLI. A fresh rules query after restarting the registered service still showed 15 minutes and the same updated revision.
 
 The developer then reset the override through the parent CLI. The registered service returned the 10-minute base limit and reported the same restored revision after a restart.
+
+On 2026-12-05, the developer added an unrestricted school app and a time-limited app through the parent CLI. The registered service returned both rules with their configured settings and retained both rules and the revision after a restart.
 
 ## Acceptance criteria
 

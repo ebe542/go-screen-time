@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -47,46 +49,67 @@ func TestRunWithParentPipeReturnsWeeklyUsageAndUpdatesChildRules(t *testing.T) {
 	start := first.Add(30 * time.Minute)
 	recordErr := ledger.RecordAppUsageWithGrants(childID, appID, start, start.Add(3*time.Minute), policy.AppAccessPolicy{})
 	overrideErr := ledger.SaveAppLimitOverride(childID, "game", 0)
-	if err := errors.Join(recordErr, overrideErr, ledger.Close()); err != nil {
+	storedErr := ledger.InsertAppRule(policy.StoredAppRule{
+		ChildID: childID, AppID: "stored-game",
+		Definition: `{"id":"stored-game","executable_paths":["C:\\Games\\stored.exe"],"policy":{"weekday_windows":[{"start":"14:00","end":"24:00"}],"app_limit_minutes":12}}`,
+	})
+	storedOverrideErr := ledger.SaveAppLimitOverride(childID, "stored-game", 7*time.Minute)
+	if err := errors.Join(recordErr, overrideErr, storedErr, storedOverrideErr, ledger.Close()); err != nil {
 		t.Fatalf("seed usage database: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	ready := make(chan struct{})
-	done := make(chan struct{})
-	var runErr error
-	go func() {
-		defer close(done)
-		runErr = RunWithParentPipe(ctx, configPath, dbPath, pipeName, parentPipeName,
-			location, nil, func() { close(ready) })
-	}()
-	defer func() {
-		cancel()
-		select {
-		case <-done:
-		case <-time.After(3 * time.Second):
-			t.Error("service did not stop after cancellation")
+	connect := func() (net.Conn, func()) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ready := make(chan struct{})
+		done := make(chan struct{})
+		var runErr error
+		go func() {
+			defer close(done)
+			runErr = RunWithParentPipe(ctx, configPath, dbPath, pipeName, parentPipeName,
+				location, nil, func() { close(ready) })
+		}()
+		var conn net.Conn
+		stopped := false
+		stop := func() {
+			t.Helper()
+			if stopped {
+				return
+			}
+			stopped = true
+			cancel()
+			if conn != nil {
+				_ = conn.Close()
+			}
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("service did not stop after cancellation")
+			}
 		}
-	}()
-	select {
-	case <-ready:
-	case <-done:
-		t.Fatalf("service stopped before readiness: %v", runErr)
-	case <-ctx.Done():
-		t.Fatalf("wait for readiness: %v", ctx.Err())
-	}
+		t.Cleanup(stop)
+		select {
+		case <-ready:
+		case <-done:
+			t.Fatalf("service stopped before readiness: %v", runErr)
+		case <-ctx.Done():
+			t.Fatalf("wait for readiness: %v", ctx.Err())
+		}
 
-	// This test service runs inside the test process and has no SCM registration.
-	conn, err := winio.DialPipeAccessImpLevel(ctx, parentPipeName,
-		windows.GENERIC_READ|windows.FILE_WRITE_DATA, winio.PipeImpLevelIdentification)
-	if err != nil {
-		t.Fatalf("dial parent pipe: %v", err)
+		// This test service runs inside the test process and has no SCM registration.
+		var dialErr error
+		conn, dialErr = winio.DialPipeAccessImpLevel(ctx, parentPipeName,
+			windows.GENERIC_READ|windows.FILE_WRITE_DATA, winio.PipeImpLevelIdentification)
+		if dialErr != nil {
+			t.Fatalf("dial parent pipe: %v", dialErr)
+		}
+		deadline, _ := ctx.Deadline()
+		if err := conn.SetDeadline(deadline); err != nil {
+			t.Fatalf("set parent pipe deadline: %v", err)
+		}
+		return conn, stop
 	}
-	defer conn.Close()
-	deadline, _ := ctx.Deadline()
-	if err := conn.SetDeadline(deadline); err != nil {
-		t.Fatalf("set parent pipe deadline: %v", err)
-	}
+	conn, stop := connect()
 	type response struct {
 		Status string                  `json:"status"`
 		Week   []usage.DatedDailyUsage `json:"week"`
@@ -122,6 +145,13 @@ func TestRunWithParentPipeReturnsWeeklyUsageAndUpdatesChildRules(t *testing.T) {
 		return result
 	}
 	readRules := map[string]string{"action": "child_rules", "child_id": childID}
+	create := map[string]any{
+		"action": "create_child_app_rule", "child_id": childID, "expected_revision": "unknown",
+		"app": control.AppRuleInput{ID: "z-new", ExecutablePaths: []string{`C:\Games\new.exe`}},
+	}
+	if got := exchange(create); got.Status != "login_required" || got.Rules != nil {
+		t.Errorf("create before login = %+v, want login required and no rules", got)
+	}
 	if got := exchange(readRules); got.Status != "login_required" || got.Rules != nil {
 		t.Errorf("rules before login = %+v, want login required and no rules", got)
 	}
@@ -142,15 +172,20 @@ func TestRunWithParentPipeReturnsWeeklyUsageAndUpdatesChildRules(t *testing.T) {
 		t.Fatalf("parent login returned %q", got.Status)
 	}
 	current := exchange(readRules)
-	if current.Status != "ok" || current.Rules == nil || current.Rules.ChildID != childID || len(current.Rules.Apps) != 2 {
-		t.Fatalf("child rules = %+v, want two configured apps", current)
+	if current.Status != "ok" || current.Rules == nil || current.Rules.ChildID != childID || len(current.Rules.Apps) != 3 {
+		t.Fatalf("child rules = %+v, want the two base apps and one stored app", current)
 	} else {
-		writer, game := current.Rules.Apps[0], current.Rules.Apps[1]
+		writer, game, stored := current.Rules.Apps[0], current.Rules.Apps[1], current.Rules.Apps[2]
 		if writer.ID != appID || writer.Policy != nil || len(writer.ExecutablePaths) != 1 || writer.ExecutablePaths[0] != writerPath {
 			t.Errorf("child app = %+v, want unrestricted writer at %q", writer, writerPath)
 		}
 		if game.ID != "game" || game.Policy == nil || game.Policy.AppLimitMinutes == nil || *game.Policy.AppLimitMinutes != 0 {
 			t.Errorf("game policy = %+v, want the stored zero-minute override", game.Policy)
+		}
+		if stored.ID != "stored-game" || len(stored.ExecutablePaths) != 1 || stored.ExecutablePaths[0] != `C:\Games\stored.exe` ||
+			stored.Policy == nil || stored.Policy.AppLimitMinutes == nil || *stored.Policy.AppLimitMinutes != 7 ||
+			len(stored.Policy.WeekdayWindows) != 1 || stored.Policy.WeekdayWindows[0].End != "24:00" {
+			t.Errorf("stored app = %+v, want its saved path and window with the seven-minute override", stored)
 		}
 	}
 	update["expected_revision"] = current.Rules.Revision
@@ -167,7 +202,7 @@ func TestRunWithParentPipeReturnsWeeklyUsageAndUpdatesChildRules(t *testing.T) {
 		t.Fatalf("update response = %+v, want updated rules and a new revision", updated)
 	}
 	if got := exchange(readRules); got.Status != "ok" || got.Rules == nil ||
-		got.Rules.Revision != updated.Rules.Revision || len(got.Rules.Apps) != 2 ||
+		got.Rules.Revision != updated.Rules.Revision || len(got.Rules.Apps) != 3 ||
 		got.Rules.Apps[1].Policy == nil || got.Rules.Apps[1].Policy.AppLimitMinutes == nil ||
 		*got.Rules.Apps[1].Policy.AppLimitMinutes != 5 {
 		t.Errorf("rules after update = %+v, want the new five-minute limit", got)
@@ -185,7 +220,7 @@ func TestRunWithParentPipeReturnsWeeklyUsageAndUpdatesChildRules(t *testing.T) {
 		resetResult.Rules.Revision == updated.Rules.Revision {
 		t.Errorf("reset response = %+v, want restored rules and a changed revision", resetResult)
 	} else if got := exchange(readRules); got.Status != "ok" || got.Rules == nil ||
-		got.Rules.Revision != resetResult.Rules.Revision || len(got.Rules.Apps) != 2 ||
+		got.Rules.Revision != resetResult.Rules.Revision || len(got.Rules.Apps) != 3 ||
 		got.Rules.Apps[1].Policy == nil || got.Rules.Apps[1].Policy.AppLimitMinutes == nil ||
 		*got.Rules.Apps[1].Policy.AppLimitMinutes != 10 {
 		t.Errorf("rules after reset = %+v, want the ten-minute base limit", got)
@@ -203,6 +238,81 @@ func TestRunWithParentPipeReturnsWeeklyUsageAndUpdatesChildRules(t *testing.T) {
 	}
 	if day := got.Week[1]; day.Date != "2026-12-04" || day.Actual != 0 || len(day.Apps) != 0 {
 		t.Errorf("second day = %+v, want an empty day", day)
+	}
+
+	beforeCreate := exchange(readRules)
+	if beforeCreate.Status != "ok" || beforeCreate.Rules == nil || beforeCreate.Rules.Revision == "" {
+		t.Fatalf("rules before creating an app = %+v, want a current revision", beforeCreate)
+	}
+	create["expected_revision"] = beforeCreate.Rules.Revision
+	created := exchange(create)
+	if created.Status != "ok" || created.Rules == nil || created.Rules.Revision == "" ||
+		created.Rules.Revision == beforeCreate.Rules.Revision {
+		t.Fatalf("create response = %+v, want the new app and revision", created)
+	}
+	if got := exchange(readRules); got.Status != "ok" || got.Rules == nil ||
+		got.Rules.Revision != created.Rules.Revision || len(got.Rules.Apps) != 4 {
+		t.Errorf("rules after create = %+v, want the four apps and the updated revision", got)
+	} else if app := got.Rules.Apps[3]; app.ID != "z-new" || app.Policy != nil || len(app.ExecutablePaths) != 1 ||
+		app.ExecutablePaths[0] != `C:\Games\new.exe` {
+		t.Errorf("new app = %+v, want the unrestricted z-new rule", app)
+	}
+	create["app"] = control.AppRuleInput{ID: "a-new", ExecutablePaths: []string{`C:\Games\another.exe`}}
+	if got := exchange(create); got.Status != "rules_conflict" || got.Rules != nil {
+		t.Errorf("stale create = %+v, want revision conflict and no rules", got)
+	}
+	create["expected_revision"] = created.Rules.Revision
+	second := exchange(create)
+	if second.Status != "ok" || second.Rules == nil || len(second.Rules.Apps) != 5 ||
+		second.Rules.Apps[3].ID != "z-new" || second.Rules.Apps[4].ID != "a-new" {
+		t.Fatalf("second create = %+v, want z-new before a-new", second)
+	}
+
+	stop()
+	conn, _ = connect()
+	if got := exchange(map[string]string{"action": "login", "password": password}); got.Status != "ok" {
+		t.Fatalf("parent login after restart returned %q", got.Status)
+	}
+	if got := exchange(readRules); got.Status != "ok" || got.Rules == nil || len(got.Rules.Apps) != 5 ||
+		got.Rules.Apps[3].ID != "z-new" || got.Rules.Apps[4].ID != "a-new" || got.Rules.Revision != second.Rules.Revision {
+		t.Errorf("rules after restart = %+v (%+v), want creation order and revision %q",
+			got, got.Rules, second.Rules.Revision)
+	}
+}
+
+func TestRunWithParentPipeRejectsStoredAppConflicts(t *testing.T) {
+	const childID = "S-1-5-21-100-200-300-1200"
+	config := fmt.Sprintf(`{"children":[{"sid":%q,"apps":[{"id":"writer","executable_paths":["C:\\School\\writer.exe"]}]}]}`, childID)
+	for _, tt := range []struct {
+		name    string
+		appID   string
+		path    string
+		wantErr string
+	}{
+		{name: "duplicate ID", appID: "writer", path: `C:\Games\game.exe`, wantErr: "duplicate app ID"},
+		{name: "duplicate path", appID: "stored", path: `c:\SCHOOL\writer.exe`, wantErr: "assigned to apps"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			configPath, dbPath, pipeName, parentPipeName := parentRuntimePaths(t, config)
+			ledger, err := sqlite.Open(dbPath, time.UTC)
+			if err != nil {
+				t.Fatal(err)
+			}
+			insertErr := ledger.InsertAppRule(policy.StoredAppRule{
+				ChildID: childID, AppID: tt.appID,
+				Definition: fmt.Sprintf(`{"id":%q,"executable_paths":[%q]}`, tt.appID, tt.path),
+			})
+			if err := errors.Join(insertErr, ledger.Close()); err != nil {
+				t.Fatalf("seed stored app: %v", err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			ready := false
+			err = RunWithParentPipe(ctx, configPath, dbPath, pipeName, parentPipeName, time.UTC, nil, func() { ready = true })
+			if ready || err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("ready = %t, startup error = %v, want %q", ready, err, tt.wantErr)
+			}
+		})
 	}
 }
 

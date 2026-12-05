@@ -24,10 +24,10 @@ type parentAccessConfig struct {
 }
 
 type childConfig struct {
-	SID    string        `json:"sid"`
-	Budget *budgetConfig `json:"daily_budget"`
-	Break  *breakConfig  `json:"break"`
-	Apps   []appConfig   `json:"apps"`
+	SID    string                 `json:"sid"`
+	Budget *budgetConfig          `json:"daily_budget"`
+	Break  *breakConfig           `json:"break"`
+	Apps   []control.AppRuleInput `json:"apps"`
 }
 
 type budgetConfig struct {
@@ -38,23 +38,6 @@ type budgetConfig struct {
 type breakConfig struct {
 	AfterMinutes    int64 `json:"after_minutes"`
 	DurationMinutes int64 `json:"duration_minutes"`
-}
-
-type appConfig struct {
-	ID              string           `json:"id"`
-	ExecutablePaths []string         `json:"executable_paths"`
-	Policy          *appPolicyConfig `json:"policy"`
-}
-
-type appPolicyConfig struct {
-	WeekdayWindows  []windowConfig `json:"weekday_windows"`
-	WeekendWindows  []windowConfig `json:"weekend_windows"`
-	AppLimitMinutes *int64         `json:"app_limit_minutes"`
-}
-
-type windowConfig struct {
-	Start string `json:"start"`
-	End   string `json:"end"`
 }
 
 // LoadRegistry reads one JSON configuration and builds the child allowlists.
@@ -136,6 +119,7 @@ func (c childConfig) buildProfile() (managedapps.ChildProfile, error) {
 			return managedapps.ChildProfile{}, fmt.Errorf("weekend budget: %w", err)
 		}
 		budget = policy.DailyBudget{WeekdayLimit: weekday, WeekendLimit: weekend}
+		profile.DailyBudget = &budget
 	}
 
 	if c.Break != nil {
@@ -162,7 +146,7 @@ func (c childConfig) buildProfile() (managedapps.ChildProfile, error) {
 			if c.Budget == nil {
 				return managedapps.ChildProfile{}, fmt.Errorf("time-limited app %q requires a daily_budget", app.ID)
 			}
-			access, err := configured.Policy.buildPolicy(budget)
+			access, err := configured.Policy.BuildPolicy(budget)
 			if err != nil {
 				return managedapps.ChildProfile{}, fmt.Errorf("configure app %q: %w", app.ID, err)
 			}
@@ -172,65 +156,6 @@ func (c childConfig) buildProfile() (managedapps.ChildProfile, error) {
 	}
 
 	return profile, nil
-}
-
-func (c appPolicyConfig) buildPolicy(budget policy.DailyBudget) (*policy.AppAccessPolicy, error) {
-	weekday, err := buildWindows(c.WeekdayWindows)
-	if err != nil {
-		return nil, fmt.Errorf("weekday_windows: %w", err)
-	}
-	weekend, err := buildWindows(c.WeekendWindows)
-	if err != nil {
-		return nil, fmt.Errorf("weekend_windows: %w", err)
-	}
-
-	access := &policy.AppAccessPolicy{
-		SharedBudget: budget,
-		Schedule: policy.UsageSchedule{
-			WeekdayWindows: weekday,
-			WeekendWindows: weekend,
-		},
-	}
-	if c.AppLimitMinutes != nil {
-		limit, err := minutesDuration(*c.AppLimitMinutes)
-		if err != nil {
-			return nil, fmt.Errorf("app_limit_minutes: %w", err)
-		}
-		access.AppLimit = &policy.AppDailyLimit{Limit: limit}
-	}
-
-	return access, nil
-}
-
-func buildWindows(configured []windowConfig) ([]policy.UsageWindow, error) {
-	windows := make([]policy.UsageWindow, 0, len(configured))
-	for _, window := range configured {
-		start, err := parseClockTime(window.Start)
-		if err != nil {
-			return nil, fmt.Errorf("window start: %w", err)
-		}
-		end, err := parseClockTime(window.End)
-		if err != nil {
-			return nil, fmt.Errorf("window end: %w", err)
-		}
-		allowed, err := policy.NewUsageWindow(start, end)
-		if err != nil {
-			return nil, err
-		}
-		windows = append(windows, allowed)
-	}
-	return windows, nil
-}
-
-func parseClockTime(value string) (policy.TimeOfDay, error) {
-	if value == "24:00" {
-		return policy.NewTimeOfDay(24, 0)
-	}
-	parsed, err := time.Parse("15:04", value)
-	if len(value) != 5 || err != nil {
-		return policy.TimeOfDay{}, fmt.Errorf("invalid clock time %q, expected HH:MM", value)
-	}
-	return policy.NewTimeOfDay(parsed.Hour(), parsed.Minute())
 }
 
 func minutesDuration(minutes int64) (time.Duration, error) {

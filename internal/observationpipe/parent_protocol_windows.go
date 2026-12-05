@@ -14,14 +14,15 @@ import (
 )
 
 type parentRequest struct {
-	Action           string    `json:"action"`
-	Password         string    `json:"password,omitempty"`
-	ChildID          string    `json:"child_id,omitempty"`
-	Day              time.Time `json:"day,omitempty"`
-	StartDate        string    `json:"start_date,omitempty"`
-	AppID            string    `json:"app_id,omitempty"`
-	LimitMinutes     *int64    `json:"limit_minutes,omitempty"`
-	ExpectedRevision string    `json:"expected_revision,omitempty"`
+	Action           string                `json:"action"`
+	Password         string                `json:"password,omitempty"`
+	ChildID          string                `json:"child_id,omitempty"`
+	Day              time.Time             `json:"day,omitempty"`
+	StartDate        string                `json:"start_date,omitempty"`
+	AppID            string                `json:"app_id,omitempty"`
+	LimitMinutes     *int64                `json:"limit_minutes,omitempty"`
+	ExpectedRevision string                `json:"expected_revision,omitempty"`
+	App              *control.AppRuleInput `json:"app,omitempty"`
 }
 
 type parentResponse struct {
@@ -225,6 +226,35 @@ func (c *ParentClient) UpdateAppLimit(
 	return control.ChildRules{}, errors.New("parent app limit update failed")
 }
 
+// CreateChildAppRule adds an app and returns the updated child rules.
+func (c *ParentClient) CreateChildAppRule(
+	ctx context.Context,
+	request control.ChildAppRuleCreate,
+) (control.ChildRules, error) {
+	response, err := c.exchange(ctx, parentRequest{
+		Action:           "create_child_app_rule",
+		ChildID:          request.ChildID,
+		ExpectedRevision: request.ExpectedRevision,
+		App:              &request.App,
+	})
+	if err != nil {
+		return control.ChildRules{}, err
+	}
+	switch response.Status {
+	case "login_required":
+		return control.ChildRules{}, control.ErrParentLoginRequired
+	case "child_not_found":
+		return control.ChildRules{}, control.ErrChildRulesNotFound
+	case "rules_conflict":
+		return control.ChildRules{}, control.ErrChildRulesConflict
+	case "ok":
+		if response.Rules != nil && response.Rules.ChildID == request.ChildID {
+			return *response.Rules, nil
+		}
+	}
+	return control.ChildRules{}, errors.New("parent app rule creation failed")
+}
+
 func serveParentConnection(
 	ctx context.Context,
 	conn net.Conn,
@@ -375,6 +405,17 @@ func serveParentRequests(
 				ChildID:          request.ChildID,
 				AppID:            request.AppID,
 				ExpectedRevision: request.ExpectedRevision,
+			})
+			response = appLimitChangeResponse(rules, err)
+		case "create_child_app_rule":
+			if request.ChildID == "" || request.ExpectedRevision == "" || request.App == nil {
+				break
+			}
+
+			rules, err := session.CreateChildAppRule(control.ChildAppRuleCreate{
+				ChildID:          request.ChildID,
+				ExpectedRevision: request.ExpectedRevision,
+				App:              *request.App,
 			})
 			response = appLimitChangeResponse(rules, err)
 		}

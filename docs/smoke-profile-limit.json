@@ -1,0 +1,23 @@
+{
+  "children": [
+    {
+      "sid": "<child Windows SID>",
+      "daily_budget": {"weekday_minutes": 10, "weekend_minutes": 10},
+      "apps": [
+        {
+          "id": "school-app",
+          "executable_paths": ["C:\\Path\\To\\SchoolApp.exe"]
+        },
+        {
+          "id": "timed-app",
+          "executable_paths": ["C:\\Path\\To\\TestApp.exe"],
+          "policy": {
+            "weekday_windows": [{"start": "00:00", "end": "24:00"}],
+            "weekend_windows": [{"start": "00:00", "end": "24:00"}],
+            "app_limit_minutes": 1
+          }
+        }
+      ]
+    }
+  ]
+}

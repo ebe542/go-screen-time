@@ -1,6 +1,7 @@
 package control
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -66,6 +67,60 @@ func NewActiveChildRulesWithOverrides(
 	}
 	rules.registry.Store(registry)
 	return rules, nil
+}
+
+// CreateChildAppRule saves a new app and publishes the updated registry.
+func (r *ActiveChildRules) CreateChildAppRule(
+	request ChildAppRuleCreate,
+	insert func(policy.StoredAppRule) error,
+) (ChildRules, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if insert == nil {
+		return ChildRules{}, errors.New("app rule storage unavailable")
+	}
+
+	current := r.Registry()
+	proposed, err := PrepareChildAppRule(current, request)
+	if err != nil {
+		return ChildRules{}, err
+	}
+
+	// Add only the new app to the base profile so existing overrides stay separate.
+	baseProfile, found := r.base.Profile(request.ChildID)
+	if !found {
+		return ChildRules{}, ErrChildRulesNotFound
+	}
+	baseProfile.Apps = append(baseProfile.Apps, proposed.Apps[len(proposed.Apps)-1])
+	nextBase, err := r.base.WithChildProfile(baseProfile)
+	if err != nil {
+		return ChildRules{}, err
+	}
+	nextActive, err := current.WithChildProfile(proposed)
+	if err != nil {
+		return ChildRules{}, err
+	}
+
+	updated, err := readChildRules(nextActive.Profile, request.ChildID)
+	if err != nil {
+		return ChildRules{}, err
+	}
+	definition, err := json.Marshal(request.App)
+	if err != nil {
+		return ChildRules{}, fmt.Errorf("encode app rule: %w", err)
+	}
+	if err := insert(policy.StoredAppRule{
+		ChildID:    request.ChildID,
+		AppID:      request.App.ID,
+		Definition: string(definition),
+	}); err != nil {
+		return ChildRules{}, fmt.Errorf("save app rule: %w", err)
+	}
+
+	r.base = nextBase
+	r.registry.Store(nextActive)
+	return updated, nil
 }
 
 // Registry returns the current registry snapshot.
