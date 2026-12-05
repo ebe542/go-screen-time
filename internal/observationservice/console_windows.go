@@ -60,12 +60,12 @@ func RunWithParentPipe(
 	if err != nil {
 		return fmt.Errorf("load saved app limits: %w", err)
 	}
-	registry, err = registry.WithAppLimitOverrides(overrides)
+	activeRules, err := control.NewActiveChildRulesWithOverrides(
+		registry, overrides, store.SaveAppLimitOverride, store.DeleteAppLimitOverride,
+	)
 	if err != nil {
 		return fmt.Errorf("apply saved app limits: %w", err)
 	}
-
-	activeRules := control.NewActiveChildRules(registry, store.SaveAppLimitOverride)
 	controller, err := control.NewControllerWithActiveRules(activeRules, store, maximumObservationGap)
 	if err != nil {
 		return fmt.Errorf("start access controller: %w", err)
@@ -106,7 +106,8 @@ func RunWithParentPipe(
 		WithChildProfiles(func(sid string) (managedapps.ChildProfile, bool) {
 			return activeRules.Registry().Profile(sid)
 		}).
-		WithAppLimitUpdates(activeRules.UpdateAppLimit)
+		WithAppLimitUpdates(activeRules.UpdateAppLimit).
+		WithAppLimitResets(activeRules.ResetAppLimit)
 	go func() {
 		done <- serveParentPipe(runCtx, parentListener, parentLogin, reports)
 	}()

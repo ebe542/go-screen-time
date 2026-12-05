@@ -57,3 +57,19 @@ func (l *Ledger) AppLimitOverrides() ([]policy.AppLimitOverride, error) {
 	}
 	return result, nil
 }
+
+// DeleteAppLimitOverride removes the override for one child and app.
+func (l *Ledger) DeleteAppLimitOverride(childID, appID string) error {
+	if strings.TrimSpace(childID) == "" || strings.TrimSpace(appID) == "" {
+		return errors.New("app limit override requires a child ID and app ID")
+	}
+
+	_, err := l.db.Exec(`
+		DELETE FROM app_limit_overrides
+		WHERE child_id = ? AND app_id = ?
+	`, childID, appID)
+	if err != nil {
+		return fmt.Errorf("delete app limit override: %w", err)
+	}
+	return nil
+}

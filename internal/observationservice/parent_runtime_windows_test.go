@@ -132,6 +132,12 @@ func TestRunWithParentPipeReturnsWeeklyUsageAndUpdatesChildRules(t *testing.T) {
 	if got := exchange(update); got.Status != "login_required" || got.Rules != nil {
 		t.Errorf("update before login = %+v, want login required and no rules", got)
 	}
+	reset := map[string]string{
+		"action": "reset_app_limit", "child_id": childID, "app_id": "game", "expected_revision": "unknown",
+	}
+	if got := exchange(reset); got.Status != "login_required" || got.Rules != nil {
+		t.Errorf("reset before login = %+v, want login required and no rules", got)
+	}
 	if got := exchange(map[string]string{"action": "login", "password": password}); got.Status != "ok" {
 		t.Fatalf("parent login returned %q", got.Status)
 	}
@@ -168,6 +174,21 @@ func TestRunWithParentPipeReturnsWeeklyUsageAndUpdatesChildRules(t *testing.T) {
 	}
 	if got := exchange(update); got.Status != "rules_conflict" || got.Rules != nil {
 		t.Errorf("stale update = %+v, want revision conflict and no rules", got)
+	}
+	reset["expected_revision"] = current.Rules.Revision
+	if got := exchange(reset); got.Status != "rules_conflict" || got.Rules != nil {
+		t.Errorf("stale reset = %+v, want revision conflict and no rules", got)
+	}
+	reset["expected_revision"] = updated.Rules.Revision
+	resetResult := exchange(reset)
+	if resetResult.Status != "ok" || resetResult.Rules == nil || resetResult.Rules.Revision == "" ||
+		resetResult.Rules.Revision == updated.Rules.Revision {
+		t.Errorf("reset response = %+v, want restored rules and a changed revision", resetResult)
+	} else if got := exchange(readRules); got.Status != "ok" || got.Rules == nil ||
+		got.Rules.Revision != resetResult.Rules.Revision || len(got.Rules.Apps) != 2 ||
+		got.Rules.Apps[1].Policy == nil || got.Rules.Apps[1].Policy.AppLimitMinutes == nil ||
+		*got.Rules.Apps[1].Policy.AppLimitMinutes != 10 {
+		t.Errorf("rules after reset = %+v, want the ten-minute base limit", got)
 	}
 	if got := exchange(map[string]string{"action": "child_rules", "child_id": "unknown"}); got.Status != "child_not_found" || got.Rules != nil {
 		t.Errorf("unknown child rules = %+v, want child not found and no rules", got)

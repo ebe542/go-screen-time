@@ -11,11 +11,26 @@ import (
 	"github.com/ebe542/go-screen-time/internal/policy"
 )
 
+type appLimitKey struct {
+	childID string
+	appID   string
+}
+
+// AppLimitReset requests that one app return to its configured base limit.
+type AppLimitReset struct {
+	ChildID          string
+	AppID            string
+	ExpectedRevision string
+}
+
 // ActiveChildRules owns the current registry and serializes app limit updates.
 type ActiveChildRules struct {
-	mu       sync.Mutex
-	registry atomic.Pointer[managedapps.Registry]
-	save     func(string, string, time.Duration) error
+	mu        sync.Mutex
+	registry  atomic.Pointer[managedapps.Registry]
+	save      func(string, string, time.Duration) error
+	base      *managedapps.Registry
+	overrides map[appLimitKey]policy.AppLimitOverride
+	delete    func(string, string) error
 }
 
 // NewActiveChildRules starts with the registry loaded by the service.
@@ -23,9 +38,34 @@ func NewActiveChildRules(
 	registry *managedapps.Registry,
 	save func(string, string, time.Duration) error,
 ) *ActiveChildRules {
-	rules := &ActiveChildRules{save: save}
+	rules := &ActiveChildRules{
+		save:      save,
+		base:      registry,
+		overrides: make(map[appLimitKey]policy.AppLimitOverride)}
 	rules.registry.Store(registry)
 	return rules
+}
+
+// NewActiveChildRulesWithOverrides loads saved limits over the base registry.
+func NewActiveChildRulesWithOverrides(
+	base *managedapps.Registry,
+	overrides []policy.AppLimitOverride,
+	save func(string, string, time.Duration) error,
+	deleteOverride func(string, string) error,
+) (*ActiveChildRules, error) {
+	registry, err := base.WithAppLimitOverrides(overrides)
+	if err != nil {
+		return nil, err
+	}
+
+	rules := NewActiveChildRules(base, save)
+	rules.delete = deleteOverride
+	for _, override := range overrides {
+		key := appLimitKey{childID: override.ChildID, appID: override.AppID}
+		rules.overrides[key] = override
+	}
+	rules.registry.Store(registry)
+	return rules, nil
 }
 
 // Registry returns the current registry snapshot.
@@ -72,6 +112,63 @@ func (r *ActiveChildRules) UpdateAppLimit(update AppLimitUpdate) (ChildRules, er
 	if err := r.save(update.ChildID, update.AppID, limit); err != nil {
 		return ChildRules{}, fmt.Errorf("save app limit: %w", err)
 	}
+
+	key := appLimitKey{childID: update.ChildID, appID: update.AppID}
+	r.overrides[key] = policy.AppLimitOverride{
+		ChildID: update.ChildID,
+		AppID:   update.AppID,
+		Limit:   limit,
+	}
+
+	r.registry.Store(next)
+	return updated, nil
+}
+
+// ResetAppLimit removes a saved app limit if the revision is current.
+func (r *ActiveChildRules) ResetAppLimit(request AppLimitReset) (ChildRules, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	current, err := r.ChildRules(request.ChildID)
+	if err != nil {
+		return ChildRules{}, err
+	}
+	// Zero is valid and lets us reuse the target and revision checks.
+	if _, err := ValidateAppLimitUpdate(current, AppLimitUpdate{
+		ChildID:          request.ChildID,
+		AppID:            request.AppID,
+		ExpectedRevision: request.ExpectedRevision,
+	}); err != nil {
+		return ChildRules{}, err
+	}
+
+	key := appLimitKey{childID: request.ChildID, appID: request.AppID}
+	if _, found := r.overrides[key]; !found {
+		return current, nil
+	}
+	if r.delete == nil {
+		return ChildRules{}, errors.New("app limit deletion unavailable")
+	}
+
+	remaining := make([]policy.AppLimitOverride, 0, len(r.overrides)-1)
+	for candidate, override := range r.overrides {
+		if candidate != key {
+			remaining = append(remaining, override)
+		}
+	}
+	next, err := r.base.WithAppLimitOverrides(remaining)
+	if err != nil {
+		return ChildRules{}, err
+	}
+	updated, err := readChildRules(next.Profile, request.ChildID)
+	if err != nil {
+		return ChildRules{}, err
+	}
+
+	if err := r.delete(request.ChildID, request.AppID); err != nil {
+		return ChildRules{}, fmt.Errorf("reset app limit: %w", err)
+	}
+	delete(r.overrides, key)
 	r.registry.Store(next)
 	return updated, nil
 }

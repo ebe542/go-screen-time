@@ -28,6 +28,7 @@ type parentUsageClient interface {
 	WeeklyUsage(context.Context, string, string) ([]usage.DatedDailyUsage, error)
 	ChildRules(context.Context, string) (control.ChildRules, error)
 	UpdateAppLimit(context.Context, control.AppLimitUpdate) (control.ChildRules, error)
+	ResetAppLimit(context.Context, control.AppLimitReset) (control.ChildRules, error)
 }
 
 func main() {
@@ -77,6 +78,7 @@ func runParentUsage(
 	appID := flags.String("app", "", "app ID for -set-app-limit")
 	minutes := flags.Int64("minutes", -1, "new daily limit in minutes")
 	revision := flags.String("revision", "", "current revision from -rules")
+	resetAppLimit := flags.Bool("reset-app-limit", false, "restore the configured daily limit of one app")
 
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -87,18 +89,28 @@ func runParentUsage(
 	if flags.NArg() != 0 || strings.TrimSpace(*child) == "" {
 		return errors.New("provide a child SID with -child and no positional arguments")
 	}
-	var usageFlagSet, updateFlagSet bool
+	var usageFlagSet, updateFlagSet, minutesFlagSet bool
 	flags.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "week", "date":
 			usageFlagSet = true
-		case "app", "minutes", "revision":
+		case "app", "revision":
 			updateFlagSet = true
+		case "minutes":
+			updateFlagSet = true
+			minutesFlagSet = true
 		}
 	})
 
 	var day time.Time
 	switch {
+	case *resetAppLimit:
+		if *setAppLimit || *rules || usageFlagSet || minutesFlagSet {
+			return errors.New("-reset-app-limit cannot be combined with -set-app-limit, -rules, -week, -date or -minutes")
+		}
+		if strings.TrimSpace(*appID) == "" || strings.TrimSpace(*revision) == "" {
+			return errors.New("-reset-app-limit requires -app and -revision")
+		}
 	case *setAppLimit:
 		if *rules || usageFlagSet {
 			return errors.New("-set-app-limit cannot be combined with -rules, -week or -date")
@@ -107,7 +119,7 @@ func runParentUsage(
 			return errors.New("-set-app-limit requires -app, -minutes (zero or more), and -revision")
 		}
 	case updateFlagSet:
-		return errors.New("-app, -minutes and -revision require -set-app-limit")
+		return errors.New("-app and -revision require -set-app-limit or -reset-app-limit; -minutes requires -set-app-limit")
 	case *rules:
 		if usageFlagSet {
 			return errors.New("-rules cannot be combined with -week or -date")
@@ -164,6 +176,21 @@ func runParentUsage(
 		}
 		if err != nil {
 			return fmt.Errorf("update app limit: %w", err)
+		}
+		return printChildRules(output, result)
+	}
+
+	if *resetAppLimit {
+		result, err := client.ResetAppLimit(requestCtx, control.AppLimitReset{
+			ChildID:          *child,
+			AppID:            *appID,
+			ExpectedRevision: *revision,
+		})
+		if errors.Is(err, control.ErrChildRulesConflict) {
+			return fmt.Errorf("%w; run -rules to get the current revision", err)
+		}
+		if err != nil {
+			return fmt.Errorf("reset app limit: %w", err)
 		}
 		return printChildRules(output, result)
 	}

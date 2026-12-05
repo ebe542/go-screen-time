@@ -164,6 +164,36 @@ func (c *ParentClient) ChildRules(ctx context.Context, childID string) (control.
 	return control.ChildRules{}, errors.New("parent child rules request failed")
 }
 
+// ResetAppLimit restores the base limit and returns the updated child rules.
+func (c *ParentClient) ResetAppLimit(
+	ctx context.Context,
+	request control.AppLimitReset,
+) (control.ChildRules, error) {
+	response, err := c.exchange(ctx, parentRequest{
+		Action:           "reset_app_limit",
+		ChildID:          request.ChildID,
+		AppID:            request.AppID,
+		ExpectedRevision: request.ExpectedRevision,
+	})
+	if err != nil {
+		return control.ChildRules{}, err
+	}
+
+	switch response.Status {
+	case "login_required":
+		return control.ChildRules{}, control.ErrParentLoginRequired
+	case "child_not_found":
+		return control.ChildRules{}, control.ErrChildRulesNotFound
+	case "rules_conflict":
+		return control.ChildRules{}, control.ErrChildRulesConflict
+	case "ok":
+		if response.Rules != nil && response.Rules.ChildID == request.ChildID {
+			return *response.Rules, nil
+		}
+	}
+	return control.ChildRules{}, errors.New("parent app limit reset failed")
+}
+
 // UpdateAppLimit changes one app limit and returns the updated child rules.
 func (c *ParentClient) UpdateAppLimit(
 	ctx context.Context,
@@ -334,12 +364,38 @@ func serveParentRequests(
 			case err != nil:
 				response.Status = "rules_unavailable"
 			default:
-				response = parentResponse{Status: "ok", Rules: &rules}
+				response = appLimitChangeResponse(rules, err)
 			}
+		case "reset_app_limit":
+			if request.ChildID == "" || request.AppID == "" || request.ExpectedRevision == "" {
+				break
+			}
+
+			rules, err := session.ResetAppLimit(control.AppLimitReset{
+				ChildID:          request.ChildID,
+				AppID:            request.AppID,
+				ExpectedRevision: request.ExpectedRevision,
+			})
+			response = appLimitChangeResponse(rules, err)
 		}
 
 		if err := writeFrame(ctx, conn, response); err != nil {
 			return err
 		}
+	}
+}
+
+func appLimitChangeResponse(rules control.ChildRules, err error) parentResponse {
+	switch {
+	case errors.Is(err, control.ErrParentLoginRequired):
+		return parentResponse{Status: "login_required"}
+	case errors.Is(err, control.ErrChildRulesNotFound):
+		return parentResponse{Status: "child_not_found"}
+	case errors.Is(err, control.ErrChildRulesConflict):
+		return parentResponse{Status: "rules_conflict"}
+	case err != nil:
+		return parentResponse{Status: "rules_unavailable"}
+	default:
+		return parentResponse{Status: "ok", Rules: &rules}
 	}
 }

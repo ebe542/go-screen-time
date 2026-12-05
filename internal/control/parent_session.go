@@ -82,6 +82,7 @@ type ParentUsageReports struct {
 	readWeekly     func(string, time.Time) ([]usage.DatedDailyUsage, error)
 	readProfile    func(string) (managedapps.ChildProfile, bool)
 	updateAppLimit func(AppLimitUpdate) (ChildRules, error)
+	resetAppLimit  func(AppLimitReset) (ChildRules, error)
 }
 
 // NewParentUsageReports configures the readers for parent usage reports.
@@ -122,4 +123,23 @@ func (s *ParentSession) UpdateAppLimit(update AppLimitUpdate) (ChildRules, error
 		return ChildRules{}, errors.New("app limit updates unavailable")
 	}
 	return s.reports.updateAppLimit(update)
+}
+
+// WithAppLimitResets adds the service operation for resetting app limits.
+func (r ParentUsageReports) WithAppLimitResets(
+	reset func(AppLimitReset) (ChildRules, error),
+) ParentUsageReports {
+	r.resetAppLimit = reset
+	return r
+}
+
+// ResetAppLimit restores an app's base limit after a successful parent login.
+func (s *ParentSession) ResetAppLimit(request AppLimitReset) (ChildRules, error) {
+	if !s.authenticated {
+		return ChildRules{}, ErrParentLoginRequired
+	}
+	if s.reports.resetAppLimit == nil {
+		return ChildRules{}, errors.New("app limit resets unavailable")
+	}
+	return s.reports.resetAppLimit(request)
 }

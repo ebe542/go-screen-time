@@ -249,12 +249,77 @@ func TestRunParentSetAppLimit(t *testing.T) {
 	}
 }
 
+func TestRunParentResetAppLimit(t *testing.T) {
+	const childID = "S-1-5-21-100-200-300-1002"
+	const revision = "current-revision"
+	for _, tt := range []struct {
+		name      string
+		extraArgs []string
+		conflict  bool
+		wantCalls []string
+	}{
+		{name: "reset without minutes", wantCalls: []string{"dial", "password", "login", "reset", "close"}},
+		{name: "reset with minutes", extraArgs: []string{"-minutes", "0"}},
+		{name: "stale revision", conflict: true, wantCalls: []string{"dial", "password", "login", "reset", "close"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var output bytes.Buffer
+			var calls []string
+			client := &testParentUsageClient{
+				login: func(context.Context, string) error {
+					calls = append(calls, "login")
+					return nil
+				},
+				resetLimit: func(_ context.Context, request control.AppLimitReset) (control.ChildRules, error) {
+					calls = append(calls, "reset")
+					want := control.AppLimitReset{ChildID: childID, AppID: "writer", ExpectedRevision: revision}
+					if request != want {
+						t.Errorf("reset = %+v, want %+v", request, want)
+					}
+					if tt.conflict {
+						return control.ChildRules{}, control.ErrChildRulesConflict
+					}
+					return control.ChildRules{ChildID: childID, Revision: "restored-revision"}, nil
+				},
+				close: func() { calls = append(calls, "close") },
+			}
+			args := append([]string{"-child", childID, "-reset-app-limit", "-app", "writer", "-revision", revision}, tt.extraArgs...)
+			err := runParentUsage(context.Background(), args, time.UTC, &output,
+				func(context.Context, string) (parentUsageClient, error) {
+					calls = append(calls, "dial")
+					return client, nil
+				}, func() (string, error) {
+					calls = append(calls, "password")
+					return "test parent password", nil
+				})
+			wantErr := tt.conflict || len(tt.extraArgs) != 0
+			if (err != nil) != wantErr || !slices.Equal(calls, tt.wantCalls) {
+				t.Fatalf("error = %v, calls = %v, want error = %t and calls = %v", err, calls, wantErr, tt.wantCalls)
+			}
+			if wantErr {
+				if output.Len() != 0 {
+					t.Errorf("failed reset printed rules: %q", output.String())
+				}
+				if tt.conflict && (!errors.Is(err, control.ErrChildRulesConflict) || !strings.Contains(err.Error(), "-rules")) {
+					t.Errorf("conflict = %v, want revision conflict and a hint to run -rules", err)
+				}
+				return
+			}
+			var got control.ChildRules
+			if err := json.Unmarshal(output.Bytes(), &got); err != nil || got.ChildID != childID || got.Revision != "restored-revision" {
+				t.Errorf("reset output = %+v, %v, want the restored rules", got, err)
+			}
+		})
+	}
+}
+
 type testParentUsageClient struct {
 	login       func(context.Context, string) error
 	read        func(context.Context, string, time.Time) (usage.DailyUsage, error)
 	readWeek    func(context.Context, string, string) ([]usage.DatedDailyUsage, error)
 	readRules   func(context.Context, string) (control.ChildRules, error)
 	updateLimit func(context.Context, control.AppLimitUpdate) (control.ChildRules, error)
+	resetLimit  func(context.Context, control.AppLimitReset) (control.ChildRules, error)
 	close       func()
 }
 
@@ -276,6 +341,10 @@ func (c *testParentUsageClient) ChildRules(ctx context.Context, childID string) 
 
 func (c *testParentUsageClient) UpdateAppLimit(ctx context.Context, update control.AppLimitUpdate) (control.ChildRules, error) {
 	return c.updateLimit(ctx, update)
+}
+
+func (c *testParentUsageClient) ResetAppLimit(ctx context.Context, request control.AppLimitReset) (control.ChildRules, error) {
+	return c.resetLimit(ctx, request)
 }
 
 func (c *testParentUsageClient) Close() error {
