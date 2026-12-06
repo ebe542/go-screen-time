@@ -86,6 +86,28 @@ func (s *ParentSession) UpdateAppLimit(update AppLimitUpdate) (ChildRules, error
 	return s.reports.updateAppLimit(update)
 }
 
+// ResetAppLimit restores an app's base limit after a successful parent login.
+func (s *ParentSession) ResetAppLimit(request AppLimitReset) (ChildRules, error) {
+	if !s.authenticated {
+		return ChildRules{}, ErrParentLoginRequired
+	}
+	if s.reports.resetAppLimit == nil {
+		return ChildRules{}, errors.New("app limit resets unavailable")
+	}
+	return s.reports.resetAppLimit(request)
+}
+
+// CreateChildAppRule creates an app rule after a successful parent login.
+func (s *ParentSession) CreateChildAppRule(request ChildAppRuleCreate) (ChildRules, error) {
+	if !s.authenticated {
+		return ChildRules{}, ErrParentLoginRequired
+	}
+	if s.reports.createChildAppRule == nil {
+		return ChildRules{}, errors.New("app rule creation unavailable")
+	}
+	return s.reports.createChildAppRule(request)
+}
+
 // ParentUsageReports provides access to recorded usage in the policy time zone.
 type ParentUsageReports struct {
 	location           *time.Location
@@ -95,6 +117,7 @@ type ParentUsageReports struct {
 	updateAppLimit     func(AppLimitUpdate) (ChildRules, error)
 	resetAppLimit      func(AppLimitReset) (ChildRules, error)
 	createChildAppRule func(ChildAppRuleCreate) (ChildRules, error)
+	deleteChildAppRule func(ChildAppRuleDelete) (ChildRules, error)
 }
 
 // NewParentUsageReports configures the readers for parent usage reports.
@@ -134,15 +157,23 @@ func (r ParentUsageReports) WithAppLimitResets(
 	return r
 }
 
-// ResetAppLimit restores an app's base limit after a successful parent login.
-func (s *ParentSession) ResetAppLimit(request AppLimitReset) (ChildRules, error) {
+// WithChildAppRuleDeletion adds the service operation for deleting app rules.
+func (r ParentUsageReports) WithChildAppRuleDeletion(
+	remove func(ChildAppRuleDelete) (ChildRules, error),
+) ParentUsageReports {
+	r.deleteChildAppRule = remove
+	return r
+}
+
+// DeleteChildAppRule removes a stored app after a successful parent login.
+func (s *ParentSession) DeleteChildAppRule(request ChildAppRuleDelete) (ChildRules, error) {
 	if !s.authenticated {
 		return ChildRules{}, ErrParentLoginRequired
 	}
-	if s.reports.resetAppLimit == nil {
-		return ChildRules{}, errors.New("app limit resets unavailable")
+	if s.reports.deleteChildAppRule == nil {
+		return ChildRules{}, errors.New("app rule deletion unavailable")
 	}
-	return s.reports.resetAppLimit(request)
+	return s.reports.deleteChildAppRule(request)
 }
 
 // WithChildAppRuleCreation adds the service operation for creating app rules.
@@ -151,15 +182,4 @@ func (r ParentUsageReports) WithChildAppRuleCreation(
 ) ParentUsageReports {
 	r.createChildAppRule = create
 	return r
-}
-
-// CreateChildAppRule creates an app rule after a successful parent login.
-func (s *ParentSession) CreateChildAppRule(request ChildAppRuleCreate) (ChildRules, error) {
-	if !s.authenticated {
-		return ChildRules{}, ErrParentLoginRequired
-	}
-	if s.reports.createChildAppRule == nil {
-		return ChildRules{}, errors.New("app rule creation unavailable")
-	}
-	return s.reports.createChildAppRule(request)
 }

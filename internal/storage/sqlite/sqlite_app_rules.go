@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -52,4 +53,31 @@ func (l *Ledger) AppRules() ([]policy.StoredAppRule, error) {
 		return nil, fmt.Errorf("read app rules: %w", err)
 	}
 	return result, nil
+}
+
+// DeleteAppRule removes a stored app rule and its limit override atomically.
+func (l *Ledger) DeleteAppRule(childID, appID string) error {
+	return l.withTx(func(tx *sql.Tx) error {
+		result, err := tx.Exec(`
+			DELETE FROM app_rules WHERE child_id = ? AND app_id = ?
+		`, childID, appID)
+		if err != nil {
+			return fmt.Errorf("delete app rule: %w", err)
+		}
+		count, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("check deleted app rule: %w", err)
+		}
+		if count != 1 {
+			return errors.New("stored app rule not found")
+		}
+
+		_, err = tx.Exec(`
+			DELETE FROM app_limit_overrides WHERE child_id = ? AND app_id = ?
+		`, childID, appID)
+		if err != nil {
+			return fmt.Errorf("delete app limit override: %w", err)
+		}
+		return nil
+	})
 }

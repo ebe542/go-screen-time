@@ -71,6 +71,7 @@ func RunWithParentPipe(
 	}
 	activeRules, err := control.NewActiveChildRulesWithOverrides(
 		registry, overrides, store.SaveAppLimitOverride, store.DeleteAppLimitOverride,
+		storedApps...,
 	)
 	if err != nil {
 		return fmt.Errorf("apply saved app limits: %w", err)
@@ -120,7 +121,10 @@ func RunWithParentPipe(
 		WithChildAppRuleCreation(
 			func(request control.ChildAppRuleCreate) (control.ChildRules, error) {
 				return activeRules.CreateChildAppRule(request, store.InsertAppRule)
-			})
+			}).
+		WithChildAppRuleDeletion(func(request control.ChildAppRuleDelete) (control.ChildRules, error) {
+			return activeRules.DeleteChildAppRule(request, store.DeleteAppRule)
+		})
 	go func() {
 		done <- serveParentPipe(runCtx, parentListener, parentLogin, reports)
 	}()

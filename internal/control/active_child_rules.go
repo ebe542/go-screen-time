@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -26,12 +27,20 @@ type AppLimitReset struct {
 
 // ActiveChildRules owns the current registry and serializes app limit updates.
 type ActiveChildRules struct {
-	mu        sync.Mutex
-	registry  atomic.Pointer[managedapps.Registry]
-	save      func(string, string, time.Duration) error
-	base      *managedapps.Registry
-	overrides map[appLimitKey]policy.AppLimitOverride
-	delete    func(string, string) error
+	mu         sync.Mutex
+	registry   atomic.Pointer[managedapps.Registry]
+	save       func(string, string, time.Duration) error
+	base       *managedapps.Registry
+	overrides  map[appLimitKey]policy.AppLimitOverride
+	delete     func(string, string) error
+	storedApps map[appLimitKey]struct{}
+}
+
+// ChildAppRuleDelete requests removal of an app added through the parent interface.
+type ChildAppRuleDelete struct {
+	ChildID          string
+	AppID            string
+	ExpectedRevision string
 }
 
 // NewActiveChildRules starts with the registry loaded by the service.
@@ -40,9 +49,11 @@ func NewActiveChildRules(
 	save func(string, string, time.Duration) error,
 ) *ActiveChildRules {
 	rules := &ActiveChildRules{
-		save:      save,
-		base:      registry,
-		overrides: make(map[appLimitKey]policy.AppLimitOverride)}
+		save:       save,
+		base:       registry,
+		overrides:  make(map[appLimitKey]policy.AppLimitOverride),
+		storedApps: make(map[appLimitKey]struct{}),
+	}
 	rules.registry.Store(registry)
 	return rules
 }
@@ -53,6 +64,7 @@ func NewActiveChildRulesWithOverrides(
 	overrides []policy.AppLimitOverride,
 	save func(string, string, time.Duration) error,
 	deleteOverride func(string, string) error,
+	storedApps ...policy.StoredAppRule,
 ) (*ActiveChildRules, error) {
 	registry, err := base.WithAppLimitOverrides(overrides)
 	if err != nil {
@@ -60,6 +72,11 @@ func NewActiveChildRulesWithOverrides(
 	}
 
 	rules := NewActiveChildRules(base, save)
+	for _, app := range storedApps {
+		key := appLimitKey{childID: app.ChildID, appID: app.AppID}
+		rules.storedApps[key] = struct{}{}
+	}
+
 	rules.delete = deleteOverride
 	for _, override := range overrides {
 		key := appLimitKey{childID: override.ChildID, appID: override.AppID}
@@ -117,6 +134,9 @@ func (r *ActiveChildRules) CreateChildAppRule(
 	}); err != nil {
 		return ChildRules{}, fmt.Errorf("save app rule: %w", err)
 	}
+
+	key := appLimitKey{childID: request.ChildID, appID: request.App.ID}
+	r.storedApps[key] = struct{}{}
 
 	r.base = nextBase
 	r.registry.Store(nextActive)
@@ -226,4 +246,69 @@ func (r *ActiveChildRules) ResetAppLimit(request AppLimitReset) (ChildRules, err
 	delete(r.overrides, key)
 	r.registry.Store(next)
 	return updated, nil
+}
+
+// DeleteChildAppRule removes a stored app if the expected revision is current.
+func (r *ActiveChildRules) DeleteChildAppRule(
+	request ChildAppRuleDelete,
+	deleteRule func(string, string) error,
+) (ChildRules, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if deleteRule == nil {
+		return ChildRules{}, errors.New("app rule deletion unavailable")
+	}
+	current := r.Registry()
+	rules, err := readChildRules(current.Profile, request.ChildID)
+	if err != nil {
+		return ChildRules{}, err
+	}
+	if request.ExpectedRevision == "" {
+		return ChildRules{}, errors.New("expected rule revision is required")
+	}
+	if request.ExpectedRevision != rules.Revision {
+		return ChildRules{}, ErrChildRulesConflict
+	}
+
+	key := appLimitKey{childID: request.ChildID, appID: request.AppID}
+	if _, found := r.storedApps[key]; !found {
+		return ChildRules{}, errors.New("only stored app rules can be deleted")
+	}
+	nextBase, err := withoutChildApp(r.base, key)
+	if err != nil {
+		return ChildRules{}, err
+	}
+	nextActive, err := withoutChildApp(current, key)
+	if err != nil {
+		return ChildRules{}, err
+	}
+	updated, err := readChildRules(nextActive.Profile, request.ChildID)
+	if err != nil {
+		return ChildRules{}, err
+	}
+
+	if err := deleteRule(request.ChildID, request.AppID); err != nil {
+		return ChildRules{}, fmt.Errorf("delete app rule: %w", err)
+	}
+	delete(r.storedApps, key)
+	delete(r.overrides, key)
+	r.base = nextBase
+	r.registry.Store(nextActive)
+	return updated, nil
+}
+
+func withoutChildApp(registry *managedapps.Registry, key appLimitKey) (*managedapps.Registry, error) {
+	profile, found := registry.Profile(key.childID)
+	if !found {
+		return nil, ErrChildRulesNotFound
+	}
+	index := slices.IndexFunc(profile.Apps, func(app managedapps.App) bool {
+		return app.ID == key.appID
+	})
+	if index < 0 {
+		return nil, errors.New("stored app rule is missing from the registry")
+	}
+	profile.Apps = slices.Delete(profile.Apps, index, index+1)
+	return registry.WithChildProfile(profile)
 }

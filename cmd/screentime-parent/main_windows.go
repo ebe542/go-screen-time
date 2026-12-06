@@ -30,6 +30,7 @@ type parentUsageClient interface {
 	UpdateAppLimit(context.Context, control.AppLimitUpdate) (control.ChildRules, error)
 	ResetAppLimit(context.Context, control.AppLimitReset) (control.ChildRules, error)
 	CreateChildAppRule(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error)
+	DeleteChildAppRule(context.Context, control.ChildAppRuleDelete) (control.ChildRules, error)
 }
 
 func main() {
@@ -104,6 +105,7 @@ func runParentUsage(
 	revision := flags.String("revision", "", "current revision from -rules")
 	resetAppLimit := flags.Bool("reset-app-limit", false, "restore the configured daily limit of one app")
 	createPath := flags.String("create-app-rule", "", "add an app rule from a JSON file")
+	deleteAppRule := flags.Bool("delete-app-rule", false, "delete a stored app rule")
 
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -136,6 +138,13 @@ func runParentUsage(
 	var newApp control.AppRuleInput
 
 	switch {
+	case *deleteAppRule:
+		if createFlagSet || *setAppLimit || *resetAppLimit || *rules || usageFlagSet || minutesFlagSet {
+			return errors.New("-delete-app-rule cannot be combined with other operations or -minutes")
+		}
+		if strings.TrimSpace(*appID) == "" || strings.TrimSpace(*revision) == "" {
+			return errors.New("-delete-app-rule requires -app and -revision")
+		}
 	case createFlagSet:
 		if *rules || *setAppLimit || *resetAppLimit || usageFlagSet || appFlagSet || minutesFlagSet {
 			return errors.New("-create-app-rule cannot be combined with other operations, -app or -minutes")
@@ -193,6 +202,21 @@ func runParentUsage(
 	defer stopRequest()
 	if err := client.Login(requestCtx, password); err != nil {
 		return fmt.Errorf("authenticate parent: %w", err)
+	}
+
+	if *deleteAppRule {
+		result, err := client.DeleteChildAppRule(requestCtx, control.ChildAppRuleDelete{
+			ChildID:          *child,
+			AppID:            *appID,
+			ExpectedRevision: *revision,
+		})
+		if errors.Is(err, control.ErrChildRulesConflict) {
+			return fmt.Errorf("%w; run -rules to get the current revision", err)
+		}
+		if err != nil {
+			return fmt.Errorf("delete app rule: %w", err)
+		}
+		return printChildRules(output, result)
 	}
 
 	if createFlagSet {

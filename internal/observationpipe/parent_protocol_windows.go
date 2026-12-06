@@ -255,6 +255,36 @@ func (c *ParentClient) CreateChildAppRule(
 	return control.ChildRules{}, errors.New("parent app rule creation failed")
 }
 
+// DeleteChildAppRule removes a stored app and returns the updated child rules.
+func (c *ParentClient) DeleteChildAppRule(
+	ctx context.Context,
+	request control.ChildAppRuleDelete,
+) (control.ChildRules, error) {
+	response, err := c.exchange(ctx, parentRequest{
+		Action:           "delete_child_app_rule",
+		ChildID:          request.ChildID,
+		AppID:            request.AppID,
+		ExpectedRevision: request.ExpectedRevision,
+	})
+	if err != nil {
+		return control.ChildRules{}, err
+	}
+
+	switch response.Status {
+	case "login_required":
+		return control.ChildRules{}, control.ErrParentLoginRequired
+	case "child_not_found":
+		return control.ChildRules{}, control.ErrChildRulesNotFound
+	case "rules_conflict":
+		return control.ChildRules{}, control.ErrChildRulesConflict
+	case "ok":
+		if response.Rules != nil && response.Rules.ChildID == request.ChildID {
+			return *response.Rules, nil
+		}
+	}
+	return control.ChildRules{}, errors.New("parent app rule deletion failed")
+}
+
 func serveParentConnection(
 	ctx context.Context,
 	conn net.Conn,
@@ -416,6 +446,17 @@ func serveParentRequests(
 				ChildID:          request.ChildID,
 				ExpectedRevision: request.ExpectedRevision,
 				App:              *request.App,
+			})
+			response = appLimitChangeResponse(rules, err)
+		case "delete_child_app_rule":
+			if request.ChildID == "" || request.AppID == "" || request.ExpectedRevision == "" {
+				break
+			}
+
+			rules, err := session.DeleteChildAppRule(control.ChildAppRuleDelete{
+				ChildID:          request.ChildID,
+				AppID:            request.AppID,
+				ExpectedRevision: request.ExpectedRevision,
 			})
 			response = appLimitChangeResponse(rules, err)
 		}

@@ -466,6 +466,14 @@ go run ./cmd/screentime-parent -child '<child Windows SID>' -create-app-rule '.\
 
 The service saves the app in SQLite and returns the updated rules and their revision. A stale revision must be refreshed with `-rules` before retrying. To check persistence, restart the registered service and run `-rules` again. The new app and the revised rule set should still be present.
 
+To delete an app added through the parent CLI, run `-rules` and use the current revision with the app ID.
+
+```powershell
+go run ./cmd/screentime-parent -child '<child Windows SID>' -delete-app-rule -app '<app ID>' -revision '<revision from -rules>'
+```
+
+The service deletes the stored rule and any individual limit override for that app, then returns the remaining rules and their revision. Recorded usage remains available. Apps defined in the JSON base profile are managed through that file.
+
 To change the daily limit of an app with an existing time policy, first run `-rules` and copy the current `revision` value. Then specify the app ID, the new limit in whole minutes, and that revision.
 
 ```powershell
@@ -493,6 +501,8 @@ On 2026-12-04, the developer changed the `writer-smoke` app limit from 10 to 15 
 The developer then reset the override through the parent CLI. The registered service returned the 10-minute base limit and reported the same restored revision after a restart.
 
 On 2026-12-05, the developer added an unrestricted school app and a time-limited app through the parent CLI. The registered service returned both rules with their configured settings and retained both rules and the revision after a restart.
+
+On 2026-12-06, the developer deleted a stored app using the parent CLI. The remaining rules and settings persisted after restarting the registered service.
 
 ## Acceptance criteria
 

@@ -269,7 +269,14 @@ func TestRunWithParentPipeReturnsWeeklyUsageAndUpdatesChildRules(t *testing.T) {
 	}
 
 	stop()
-	conn, _ = connect()
+	conn, stop = connect()
+	remove := map[string]string{
+		"action": "delete_child_app_rule", "child_id": childID, "app_id": "z-new",
+		"expected_revision": second.Rules.Revision,
+	}
+	if got := exchange(remove); got.Status != "login_required" || got.Rules != nil {
+		t.Errorf("delete before login = %+v, want login required and no rules", got)
+	}
 	if got := exchange(map[string]string{"action": "login", "password": password}); got.Status != "ok" {
 		t.Fatalf("parent login after restart returned %q", got.Status)
 	}
@@ -277,6 +284,28 @@ func TestRunWithParentPipeReturnsWeeklyUsageAndUpdatesChildRules(t *testing.T) {
 		got.Rules.Apps[3].ID != "z-new" || got.Rules.Apps[4].ID != "a-new" || got.Rules.Revision != second.Rules.Revision {
 		t.Errorf("rules after restart = %+v (%+v), want creation order and revision %q",
 			got, got.Rules, second.Rules.Revision)
+	}
+	remove["expected_revision"] = created.Rules.Revision
+	if got := exchange(remove); got.Status != "rules_conflict" || got.Rules != nil {
+		t.Errorf("stale delete = %+v, want revision conflict and no rules", got)
+	}
+	remove["expected_revision"] = second.Rules.Revision
+	removed := exchange(remove)
+	if removed.Status != "ok" || removed.Rules == nil || len(removed.Rules.Apps) != 4 ||
+		removed.Rules.Apps[3].ID != "a-new" || removed.Rules.Revision == "" ||
+		removed.Rules.Revision == second.Rules.Revision {
+		t.Fatalf("delete response = %+v (%+v), want rules without z-new and a new revision", removed, removed.Rules)
+	}
+
+	stop()
+	conn, _ = connect()
+	if got := exchange(map[string]string{"action": "login", "password": password}); got.Status != "ok" {
+		t.Fatalf("parent login after deletion and restart returned %q", got.Status)
+	}
+	if got := exchange(readRules); got.Status != "ok" || got.Rules == nil || len(got.Rules.Apps) != 4 ||
+		got.Rules.Apps[3].ID != "a-new" || got.Rules.Revision != removed.Rules.Revision {
+		t.Errorf("rules after deletion and restart = %+v (%+v), want the remaining apps and revision %q",
+			got, got.Rules, removed.Rules.Revision)
 	}
 }
 

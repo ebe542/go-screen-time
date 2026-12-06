@@ -389,6 +389,62 @@ func TestRunParentCreateAppRule(t *testing.T) {
 	}
 }
 
+func TestRunParentDeleteAppRule(t *testing.T) {
+	const childID = "S-1-5-21-100-200-300-1002"
+	for _, tt := range []struct {
+		name string
+		err  error
+	}{
+		{name: "delete"},
+		{name: "stale revision", err: control.ErrChildRulesConflict},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var output bytes.Buffer
+			var calls []string
+			client := &testParentUsageClient{
+				login: func(context.Context, string) error {
+					calls = append(calls, "login")
+					return nil
+				},
+				deleteApp: func(_ context.Context, request control.ChildAppRuleDelete) (control.ChildRules, error) {
+					calls = append(calls, "delete")
+					want := control.ChildAppRuleDelete{ChildID: childID, AppID: "game", ExpectedRevision: "current-revision"}
+					if request != want {
+						t.Errorf("delete request = %+v, want %+v", request, want)
+					}
+					return control.ChildRules{ChildID: childID, Revision: "new-revision"}, tt.err
+				},
+				close: func() { calls = append(calls, "close") },
+			}
+			err := runParentUsage(context.Background(), []string{
+				"-child", childID, "-delete-app-rule", "-app", "game", "-revision", "current-revision",
+			}, time.UTC, &output, func(context.Context, string) (parentUsageClient, error) {
+				calls = append(calls, "dial")
+				return client, nil
+			}, func() (string, error) {
+				calls = append(calls, "password")
+				return "test parent password", nil
+			})
+			if want := []string{"dial", "password", "login", "delete", "close"}; !slices.Equal(calls, want) {
+				t.Errorf("calls = %v, want %v", calls, want)
+			}
+			if tt.err != nil {
+				if !errors.Is(err, tt.err) || !strings.Contains(err.Error(), "-rules") || output.Len() != 0 {
+					t.Errorf("conflict = %v, output = %q, want conflict with a -rules hint and no JSON", err, output.String())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got control.ChildRules
+			if err := json.Unmarshal(output.Bytes(), &got); err != nil || got.ChildID != childID || got.Revision != "new-revision" || len(got.Apps) != 0 {
+				t.Errorf("delete output = %+v, %v, want the child and updated revision without the removed app", got, err)
+			}
+		})
+	}
+}
+
 type testParentUsageClient struct {
 	login       func(context.Context, string) error
 	read        func(context.Context, string, time.Time) (usage.DailyUsage, error)
@@ -397,6 +453,7 @@ type testParentUsageClient struct {
 	updateLimit func(context.Context, control.AppLimitUpdate) (control.ChildRules, error)
 	resetLimit  func(context.Context, control.AppLimitReset) (control.ChildRules, error)
 	createApp   func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error)
+	deleteApp   func(context.Context, control.ChildAppRuleDelete) (control.ChildRules, error)
 	close       func()
 }
 
@@ -426,6 +483,10 @@ func (c *testParentUsageClient) ResetAppLimit(ctx context.Context, request contr
 
 func (c *testParentUsageClient) CreateChildAppRule(ctx context.Context, request control.ChildAppRuleCreate) (control.ChildRules, error) {
 	return c.createApp(ctx, request)
+}
+
+func (c *testParentUsageClient) DeleteChildAppRule(ctx context.Context, request control.ChildAppRuleDelete) (control.ChildRules, error) {
+	return c.deleteApp(ctx, request)
 }
 
 func (c *testParentUsageClient) Close() error {
