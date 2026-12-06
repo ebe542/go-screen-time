@@ -23,6 +23,7 @@ type parentRequest struct {
 	LimitMinutes     *int64                `json:"limit_minutes,omitempty"`
 	ExpectedRevision string                `json:"expected_revision,omitempty"`
 	App              *control.AppRuleInput `json:"app,omitempty"`
+	Minutes          int64                 `json:"minutes,omitempty"`
 }
 
 type parentResponse struct {
@@ -315,6 +316,29 @@ func (c *ParentClient) EditChildAppRule(
 	return control.ChildRules{}, errors.New("parent app rule edit failed")
 }
 
+// GrantBonus adds time to the child's shared budget or one app.
+func (c *ParentClient) GrantBonus(ctx context.Context, request control.ParentBonusGrant) error {
+	response, err := c.exchange(ctx, parentRequest{
+		Action:  "grant_bonus",
+		ChildID: request.ChildID,
+		AppID:   request.AppID,
+		Minutes: request.Minutes,
+	})
+	if err != nil {
+		return err
+	}
+	switch response.Status {
+	case "ok":
+		return nil
+	case "login_required":
+		return control.ErrParentLoginRequired
+	case "child_not_found":
+		return control.ErrChildRulesNotFound
+	default:
+		return errors.New("parent bonus grant failed")
+	}
+}
+
 func serveParentConnection(
 	ctx context.Context,
 	conn net.Conn,
@@ -500,6 +524,22 @@ func serveParentRequests(
 				ExpectedRevision: request.ExpectedRevision,
 			})
 			response = appLimitChangeResponse(rules, err)
+		case "grant_bonus":
+			err := session.GrantBonus(control.ParentBonusGrant{
+				ChildID: request.ChildID,
+				AppID:   request.AppID,
+				Minutes: request.Minutes,
+			}, now())
+			switch {
+			case errors.Is(err, control.ErrParentLoginRequired):
+				response.Status = "login_required"
+			case errors.Is(err, control.ErrChildRulesNotFound):
+				response.Status = "child_not_found"
+			case err != nil:
+				response.Status = "bonus_unavailable"
+			default:
+				response.Status = "ok"
+			}
 		}
 
 		if err := writeFrame(ctx, conn, response); err != nil {

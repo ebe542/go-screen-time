@@ -231,6 +231,16 @@ When the service shows `Running`, sign in to the child account and start the hel
 & "$env:ProgramFiles\GoScreenTime\sessionhelper.exe" -pipe '\\.\pipe\go-screen-time-observations'
 ```
 
+### First release requirement for installation and startup
+
+The first release requires automated service installation, service startup and recovery, child helper startup, and creation and repair of the per-user toast shortcut. Complete the reboot and shortcut repair checks below before publishing the first release.
+
+Configure the Windows Service Control Manager to start `GoScreenTime` automatically at boot and restart it after an unexpected failure. Register `sessionhelper` to start at sign-in for each configured child account. The helper should reconnect if it starts before the service is ready or if the service restarts. Windows should run the helper in the child's interactive session.
+
+Create the Start menu shortcut with AppUserModelID `GoScreenTime.SessionHelper` for each child account. The installation or sign-in setup should verify the shortcut and repair it if it is missing or points to an outdated helper. Repeating the setup should keep a single shortcut. Verify the setup by rebooting, signing in as a child, and checking that a previously exhausted limit still applies without manually starting either program. Remove the test shortcut and verify that the setup restores it and that a warning toast appears.
+
+While the service or helper is unavailable, the current foreground-based enforcement cannot close an app. Automatic startup and recovery reduce that gap. Launch-time enforcement remains a separate feature.
+
 ### Update or diagnose an existing service
 
 In an administrator PowerShell, inspect the registered executable, configuration and database paths.
@@ -506,6 +516,15 @@ go run ./cmd/screentime-parent -child '<child Windows SID>' -reset-app-limit -ap
 
 The service deletes the saved override and returns the restored rules. If the JSON profile defines no individual app limit, the app uses the shared daily budget and its other configured time rules. Previously recorded usage is retained.
 
+Use `-grant-bonus` to add whole minutes for the current day in the service's policy time zone. Omit `-app` to credit the shared daily budget. Include the ID of a time-limited app to credit that app. The command confirms a successful grant.
+
+```powershell
+go run ./cmd/screentime-parent -child '<child Windows SID>' -grant-bonus -minutes 5
+go run ./cmd/screentime-parent -child '<child Windows SID>' -grant-bonus -app writer-smoke -minutes 5
+```
+
+For a live test of an app grant, let a disposable app reach its individual limit during an allowed window, with shared time still available and no active break. Give that app one bonus minute and reopen it. The app should remain usable until the additional foreground time runs out.
+
 The client verifies the running service before prompting for the password. The default parent pipe is `\\.\pipe\go-screen-time-observations-parent`. If the service uses a custom observation pipe, add `-pipe` to the client command and use the service's pipe name with `-parent` appended.
 
 On 2026-12-02, the developer confirmed that the registered service returned `Total: 0s` with a fresh database. After running the session helper under the child account and using LibreOffice Writer, the same parent query reported `1m6.3989596s` in total and under `writer-smoke`.
@@ -521,6 +540,10 @@ On 2026-12-05, the developer added an unrestricted school app and a time-limited
 On 2026-12-06, the developer deleted a stored app using the parent CLI. The remaining rules and settings persisted after restarting the registered service.
 
 The developer also confirmed that changes made to a stored app with `-edit-app-rule` took effect and remained visible after restarting the registered service.
+
+In a local app bonus smoke test, the app reached its original limit, became usable again after the parent granted bonus time, and was closed after the additional time ran out. The session helper logged an advance warning, but the developer did not see a toast banner during this run. Notification delivery remains unverified for this scenario.
+
+The Start menu app ID was missing under the child account. Repeating the shortcut setup made `GoScreenTime.SessionHelper` visible again in `Get-StartApps`. A visible toast after this repair remained to be verified.
 
 ## Acceptance criteria
 

@@ -32,6 +32,7 @@ type parentUsageClient interface {
 	CreateChildAppRule(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error)
 	DeleteChildAppRule(context.Context, control.ChildAppRuleDelete) (control.ChildRules, error)
 	EditChildAppRule(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error)
+	GrantBonus(context.Context, control.ParentBonusGrant) error
 }
 
 func main() {
@@ -108,6 +109,7 @@ func runParentUsage(
 	createPath := flags.String("create-app-rule", "", "add an app rule from a JSON file")
 	deleteAppRule := flags.Bool("delete-app-rule", false, "delete a stored app rule")
 	editPath := flags.String("edit-app-rule", "", "edit an app rule using a JSON file")
+	grantBonus := flags.Bool("grant-bonus", false, "grant bonus minutes for the current day")
 
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -118,7 +120,8 @@ func runParentUsage(
 	if flags.NArg() != 0 || strings.TrimSpace(*child) == "" {
 		return errors.New("provide a child SID with -child and no positional arguments")
 	}
-	var usageFlagSet, updateFlagSet, minutesFlagSet, createFlagSet, appFlagSet, editFlagSet bool
+	var usageFlagSet, updateFlagSet, minutesFlagSet bool
+	var createFlagSet, appFlagSet, editFlagSet, revisionFlagSet bool
 	flags.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "week", "date":
@@ -131,6 +134,7 @@ func runParentUsage(
 			minutesFlagSet = true
 		case "revision":
 			updateFlagSet = true
+			revisionFlagSet = true
 		case "create-app-rule":
 			createFlagSet = true
 		case "edit-app-rule":
@@ -142,6 +146,17 @@ func runParentUsage(
 	var newApp control.AppRuleInput
 
 	switch {
+	case *grantBonus:
+		if createFlagSet || editFlagSet || *deleteAppRule || *rules ||
+			*setAppLimit || *resetAppLimit || usageFlagSet || revisionFlagSet {
+			return errors.New("-grant-bonus cannot be combined with other operations or -revision")
+		}
+		if *minutes <= 0 {
+			return errors.New("-grant-bonus requires positive -minutes")
+		}
+		if appFlagSet && strings.TrimSpace(*appID) == "" {
+			return errors.New("-app requires an app ID")
+		}
 	case *deleteAppRule:
 		if createFlagSet || *setAppLimit || *resetAppLimit || *rules || usageFlagSet || minutesFlagSet {
 			return errors.New("-delete-app-rule cannot be combined with other operations or -minutes")
@@ -211,6 +226,23 @@ func runParentUsage(
 	defer stopRequest()
 	if err := client.Login(requestCtx, password); err != nil {
 		return fmt.Errorf("authenticate parent: %w", err)
+	}
+
+	if *grantBonus {
+		if err := client.GrantBonus(requestCtx, control.ParentBonusGrant{
+			ChildID: *child,
+			AppID:   *appID,
+			Minutes: *minutes,
+		}); err != nil {
+			return fmt.Errorf("grant bonus time: %w", err)
+		}
+
+		if *appID == "" {
+			_, err := fmt.Fprintf(output, "Granted %d bonus minutes to the shared budget.\n", *minutes)
+			return err
+		}
+		_, err := fmt.Fprintf(output, "Granted %d bonus minutes to %s.\n", *minutes, *appID)
+		return err
 	}
 
 	if editFlagSet {

@@ -127,7 +127,8 @@ func RunWithParentPipe(
 		}).
 		WithChildAppRuleEditing(func(request control.ChildAppRuleEdit) (control.ChildRules, error) {
 			return activeRules.EditChildAppRule(request, store.UpdateAppRule)
-		})
+		}).
+		WithBonusGrants(store.GrantBonus)
 	go func() {
 		done <- serveParentPipe(runCtx, parentListener, parentLogin, reports)
 	}()

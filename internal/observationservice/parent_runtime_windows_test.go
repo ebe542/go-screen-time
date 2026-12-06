@@ -288,6 +288,9 @@ func TestRunWithParentPipeReturnsWeeklyUsageAndUpdatesChildRules(t *testing.T) {
 	if got := exchange(edit); got.Status != "login_required" || got.Rules != nil {
 		t.Errorf("edit before login = %+v, want login required and no rules", got)
 	}
+	if got := exchange(map[string]any{"action": "grant_bonus", "child_id": childID, "minutes": 99}); got.Status != "login_required" {
+		t.Errorf("bonus before login = %+v, want login required", got)
+	}
 	if got := exchange(map[string]string{"action": "login", "password": password}); got.Status != "ok" {
 		t.Fatalf("parent login after restart returned %q", got.Status)
 	}
@@ -316,6 +319,13 @@ func TestRunWithParentPipeReturnsWeeklyUsageAndUpdatesChildRules(t *testing.T) {
 		edited.Rules.Revision == "" || edited.Rules.Revision == removed.Rules.Revision {
 		t.Fatalf("edit response = %+v (%+v), want updated rules and a new revision", edited, edited.Rules)
 	}
+	if got := exchange(map[string]any{"action": "grant_bonus", "child_id": childID, "minutes": 3}); got.Status != "ok" {
+		t.Errorf("shared bonus = %+v, want ok", got)
+	}
+	if got := exchange(map[string]any{"action": "grant_bonus", "child_id": childID, "app_id": "a-new", "minutes": 2}); got.Status != "ok" {
+		t.Errorf("app bonus = %+v, want ok", got)
+	}
+	grantCheckAt := time.Now().In(location)
 
 	stop()
 	conn, _ = connect()
@@ -330,6 +340,25 @@ func TestRunWithParentPipeReturnsWeeklyUsageAndUpdatesChildRules(t *testing.T) {
 		app.Policy == nil || app.Policy.AppLimitMinutes == nil || *app.Policy.AppLimitMinutes != limit ||
 		len(app.Policy.WeekdayWindows) != 1 || app.Policy.WeekdayWindows[0] != (control.ChildUsageWindow{Start: "15:00", End: "19:00"}) {
 		t.Errorf("edited app after restart = %+v, want the replacement path, eight-minute limit and weekday window", app)
+	}
+	reopened, err := sqlite.Open(dbPath, location)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	// Include the preceding policy day if a grant crossed midnight during the test.
+	midnight := time.Date(grantCheckAt.Year(), grantCheckAt.Month(), grantCheckAt.Day(), 0, 0, 0, 0, location)
+	var shared, app time.Duration
+	for _, at := range []time.Time{midnight.Add(-time.Nanosecond), grantCheckAt} {
+		bonuses, err := reopened.BonusesFor(childID, "a-new", at)
+		if err != nil {
+			t.Fatalf("read bonus time after restart: %v", err)
+		}
+		shared += bonuses.Shared.Granted
+		app += bonuses.App.Granted
+	}
+	if shared != 3*time.Minute || app != 2*time.Minute {
+		t.Errorf("bonuses after restart = shared %s, app %s, want shared 3m and app 2m", shared, app)
 	}
 }
 

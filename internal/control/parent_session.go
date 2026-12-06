@@ -119,6 +119,7 @@ type ParentUsageReports struct {
 	createChildAppRule func(ChildAppRuleCreate) (ChildRules, error)
 	deleteChildAppRule func(ChildAppRuleDelete) (ChildRules, error)
 	editChildAppRule   func(ChildAppRuleEdit) (ChildRules, error)
+	grantBonus         func(childID, appID string, at time.Time, duration time.Duration) error
 }
 
 // NewParentUsageReports configures the readers for parent usage reports.
@@ -163,6 +164,14 @@ func (r ParentUsageReports) WithChildAppRuleDeletion(
 	remove func(ChildAppRuleDelete) (ChildRules, error),
 ) ParentUsageReports {
 	r.deleteChildAppRule = remove
+	return r
+}
+
+// WithBonusGrants adds the service operation for granting bonus time.
+func (r ParentUsageReports) WithBonusGrants(
+	grant func(string, string, time.Time, time.Duration) error,
+) ParentUsageReports {
+	r.grantBonus = grant
 	return r
 }
 

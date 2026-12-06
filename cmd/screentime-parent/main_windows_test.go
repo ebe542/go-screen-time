@@ -459,6 +459,59 @@ func TestRunParentDeleteAppRule(t *testing.T) {
 	}
 }
 
+func TestRunParentGrantBonus(t *testing.T) {
+	const childID = "S-1-5-21-100-200-300-1002"
+	loginErr := errors.New("login failed")
+	for _, tt := range []struct {
+		name     string
+		args     []string
+		app      string
+		loginErr error
+		want     []string
+		wantErr  bool
+	}{
+		{name: "shared", args: []string{"-minutes", "5"}, want: []string{"dial", "password", "login", "grant", "close"}},
+		{name: "app", args: []string{"-app", "writer", "-minutes", "5"}, app: "writer", want: []string{"dial", "password", "login", "grant", "close"}},
+		{name: "zero minutes", args: []string{"-minutes", "0"}, wantErr: true},
+		{name: "missing minutes", wantErr: true},
+		{name: "failed login", args: []string{"-minutes", "5"}, loginErr: loginErr, wantErr: true, want: []string{"dial", "password", "login", "close"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var output bytes.Buffer
+			var calls []string
+			client := &testParentUsageClient{
+				login: func(context.Context, string) error {
+					calls = append(calls, "login")
+					return tt.loginErr
+				},
+				grantBonus: func(_ context.Context, request control.ParentBonusGrant) error {
+					calls = append(calls, "grant")
+					if want := (control.ParentBonusGrant{ChildID: childID, AppID: tt.app, Minutes: 5}); request != want {
+						t.Errorf("grant = %+v, want %+v", request, want)
+					}
+					return nil
+				},
+				close: func() { calls = append(calls, "close") },
+			}
+			args := append([]string{"-child", childID, "-grant-bonus"}, tt.args...)
+			err := runParentUsage(context.Background(), args, time.UTC, &output,
+				func(context.Context, string) (parentUsageClient, error) {
+					calls = append(calls, "dial")
+					return client, nil
+				}, func() (string, error) {
+					calls = append(calls, "password")
+					return "test parent password", nil
+				})
+			if (err != nil) != tt.wantErr || !slices.Equal(calls, tt.want) {
+				t.Errorf("error = %v, calls = %v, want error = %t and calls = %v", err, calls, tt.wantErr, tt.want)
+			}
+			if tt.wantErr && output.Len() != 0 {
+				t.Errorf("failed grant printed a confirmation: %q", output.String())
+			}
+		})
+	}
+}
+
 type testParentUsageClient struct {
 	login       func(context.Context, string) error
 	read        func(context.Context, string, time.Time) (usage.DailyUsage, error)
@@ -470,6 +523,7 @@ type testParentUsageClient struct {
 	editApp     func(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error)
 	deleteApp   func(context.Context, control.ChildAppRuleDelete) (control.ChildRules, error)
 	close       func()
+	grantBonus  func(context.Context, control.ParentBonusGrant) error
 }
 
 func (c *testParentUsageClient) Login(ctx context.Context, password string) error {
@@ -506,6 +560,10 @@ func (c *testParentUsageClient) EditChildAppRule(ctx context.Context, request co
 
 func (c *testParentUsageClient) DeleteChildAppRule(ctx context.Context, request control.ChildAppRuleDelete) (control.ChildRules, error) {
 	return c.deleteApp(ctx, request)
+}
+
+func (c *testParentUsageClient) GrantBonus(ctx context.Context, request control.ParentBonusGrant) error {
+	return c.grantBonus(ctx, request)
 }
 
 func (c *testParentUsageClient) Close() error {
