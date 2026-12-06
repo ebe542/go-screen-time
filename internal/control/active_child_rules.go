@@ -312,3 +312,89 @@ func withoutChildApp(registry *managedapps.Registry, key appLimitKey) (*manageda
 	profile.Apps = slices.Delete(profile.Apps, index, index+1)
 	return registry.WithChildProfile(profile)
 }
+
+// ChildAppRuleEdit replaces the settings of an existing stored app.
+type ChildAppRuleEdit struct {
+	ChildID          string
+	ExpectedRevision string
+	App              AppRuleInput
+}
+
+// EditChildAppRule saves and publishes an edited stored app.
+func (r *ActiveChildRules) EditChildAppRule(
+	request ChildAppRuleEdit,
+	save func(policy.StoredAppRule) error,
+) (ChildRules, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if save == nil {
+		return ChildRules{}, errors.New("app rule storage unavailable")
+	}
+	current := r.Registry()
+	rules, err := readChildRules(current.Profile, request.ChildID)
+	if err != nil {
+		return ChildRules{}, err
+	}
+	if request.ExpectedRevision == "" {
+		return ChildRules{}, errors.New("expected rule revision is required")
+	}
+	if request.ExpectedRevision != rules.Revision {
+		return ChildRules{}, ErrChildRulesConflict
+	}
+
+	key := appLimitKey{childID: request.ChildID, appID: request.App.ID}
+	if _, found := r.storedApps[key]; !found {
+		return ChildRules{}, errors.New("only stored app rules can be edited")
+	}
+
+	baseProfile, found := r.base.Profile(key.childID)
+	if !found {
+		return ChildRules{}, ErrChildRulesNotFound
+	}
+	app, err := buildChildApp(baseProfile, request.App)
+	if err != nil {
+		return ChildRules{}, err
+	}
+	nextBase, err := replaceChildApp(r.base, key, app)
+	if err != nil {
+		return ChildRules{}, err
+	}
+	nextActive, err := replaceChildApp(current, key, app)
+	if err != nil {
+		return ChildRules{}, err
+	}
+	updated, err := readChildRules(nextActive.Profile, key.childID)
+	if err != nil {
+		return ChildRules{}, err
+	}
+	definition, err := json.Marshal(request.App)
+	if err != nil {
+		return ChildRules{}, fmt.Errorf("encode app rule: %w", err)
+	}
+	if err := save(policy.StoredAppRule{
+		ChildID: key.childID, AppID: key.appID, Definition: string(definition),
+	}); err != nil {
+		return ChildRules{}, fmt.Errorf("save edited app rule: %w", err)
+	}
+
+	delete(r.overrides, key)
+	r.base = nextBase
+	r.registry.Store(nextActive)
+	return updated, nil
+}
+
+func replaceChildApp(registry *managedapps.Registry, key appLimitKey, app managedapps.App) (*managedapps.Registry, error) {
+	profile, found := registry.Profile(key.childID)
+	if !found {
+		return nil, ErrChildRulesNotFound
+	}
+	index := slices.IndexFunc(profile.Apps, func(existing managedapps.App) bool {
+		return existing.ID == key.appID
+	})
+	if index < 0 {
+		return nil, errors.New("stored app rule is missing from the registry")
+	}
+	profile.Apps[index] = app
+	return registry.WithChildProfile(profile)
+}

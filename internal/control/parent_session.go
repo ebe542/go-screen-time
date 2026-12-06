@@ -118,6 +118,7 @@ type ParentUsageReports struct {
 	resetAppLimit      func(AppLimitReset) (ChildRules, error)
 	createChildAppRule func(ChildAppRuleCreate) (ChildRules, error)
 	deleteChildAppRule func(ChildAppRuleDelete) (ChildRules, error)
+	editChildAppRule   func(ChildAppRuleEdit) (ChildRules, error)
 }
 
 // NewParentUsageReports configures the readers for parent usage reports.
@@ -182,4 +183,23 @@ func (r ParentUsageReports) WithChildAppRuleCreation(
 ) ParentUsageReports {
 	r.createChildAppRule = create
 	return r
+}
+
+// WithChildAppRuleEditing adds the service operation for editing app rules.
+func (r ParentUsageReports) WithChildAppRuleEditing(
+	edit func(ChildAppRuleEdit) (ChildRules, error),
+) ParentUsageReports {
+	r.editChildAppRule = edit
+	return r
+}
+
+// EditChildAppRule edits a stored app after a successful parent login.
+func (s *ParentSession) EditChildAppRule(request ChildAppRuleEdit) (ChildRules, error) {
+	if !s.authenticated {
+		return ChildRules{}, ErrParentLoginRequired
+	}
+	if s.reports.editChildAppRule == nil {
+		return ChildRules{}, errors.New("app rule editing unavailable")
+	}
+	return s.reports.editChildAppRule(request)
 }

@@ -418,6 +418,14 @@ Define parent operations independently of how a client connects. The Windows ser
 
 The weekly usage report uses the shared operation through the existing pipe. The daily CLI invocation remains available. Design and test the HTTPS endpoint separately before enabling network access.
 
+### Planned configuration storage
+
+Use SQLite as the sole source of active child profiles, shared daily budgets, break settings, and app rules. New installations start without default app rules. Parents can add, edit, and delete rules through the parent interface. Routine app edits update the stored rule directly. The decision to retain a separate resettable limit remains open.
+
+Keep the initial parent account SIDs and password verifier in administrator-controlled service configuration so the first parent can sign in. The format of that bootstrap configuration remains open. JSON smoke-test profiles can serve as optional input when setting up a test database. Startup should load the resulting SQLite rules so previously deleted apps stay deleted.
+
+When upgrading an existing installation, transfer the effective child and app rules, including active limit overrides, to SQLite once. Preserve the recorded usage. The current service still requires `-config` and loads the JSON base profile before the SQLite additions and overrides.
+
 ### Parent CLI setup and Windows smoke test
 
 Under the parent Windows account, run `whoami.exe /user` in PowerShell to find the account SID, then run `go run ./cmd/screentime-parent hash-password` from the project directory. Enter the password twice. The command prints the Argon2id verifier to standard output.
@@ -466,6 +474,14 @@ go run ./cmd/screentime-parent -child '<child Windows SID>' -create-app-rule '.\
 
 The service saves the app in SQLite and returns the updated rules and their revision. A stale revision must be refreshed with `-rules` before retrying. To check persistence, restart the registered service and run `-rules` again. The new app and the revised rule set should still be present.
 
+To edit an app added through the parent CLI, save the full replacement rule as an app object. Keep its existing ID. The file can change its executable paths, weekday and weekend windows, and individual limit. Omit `policy` to make the app unrestricted. Obtain the current revision with `-rules`.
+
+```powershell
+go run ./cmd/screentime-parent -child '<child Windows SID>' -edit-app-rule '.\app-rule.json' -revision '<revision from -rules>'
+```
+
+The service saves the replacement rule and removes any previous individual limit override in the same SQLite transaction. The submitted limit becomes the app's base limit. Recorded usage remains associated with the app ID.
+
 To delete an app added through the parent CLI, run `-rules` and use the current revision with the app ID.
 
 ```powershell
@@ -503,6 +519,8 @@ The developer then reset the override through the parent CLI. The registered ser
 On 2026-12-05, the developer added an unrestricted school app and a time-limited app through the parent CLI. The registered service returned both rules with their configured settings and retained both rules and the revision after a restart.
 
 On 2026-12-06, the developer deleted a stored app using the parent CLI. The remaining rules and settings persisted after restarting the registered service.
+
+The developer also confirmed that changes made to a stored app with `-edit-app-rule` took effect and remained visible after restarting the registered service.
 
 ## Acceptance criteria
 

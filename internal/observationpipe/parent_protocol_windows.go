@@ -285,6 +285,36 @@ func (c *ParentClient) DeleteChildAppRule(
 	return control.ChildRules{}, errors.New("parent app rule deletion failed")
 }
 
+// EditChildAppRule replaces a stored rule and returns the updated child rules.
+func (c *ParentClient) EditChildAppRule(
+	ctx context.Context,
+	request control.ChildAppRuleEdit,
+) (control.ChildRules, error) {
+	response, err := c.exchange(ctx, parentRequest{
+		Action:           "edit_child_app_rule",
+		ChildID:          request.ChildID,
+		ExpectedRevision: request.ExpectedRevision,
+		App:              &request.App,
+	})
+	if err != nil {
+		return control.ChildRules{}, err
+	}
+
+	switch response.Status {
+	case "login_required":
+		return control.ChildRules{}, control.ErrParentLoginRequired
+	case "child_not_found":
+		return control.ChildRules{}, control.ErrChildRulesNotFound
+	case "rules_conflict":
+		return control.ChildRules{}, control.ErrChildRulesConflict
+	case "ok":
+		if response.Rules != nil && response.Rules.ChildID == request.ChildID {
+			return *response.Rules, nil
+		}
+	}
+	return control.ChildRules{}, errors.New("parent app rule edit failed")
+}
+
 func serveParentConnection(
 	ctx context.Context,
 	conn net.Conn,
@@ -443,6 +473,17 @@ func serveParentRequests(
 			}
 
 			rules, err := session.CreateChildAppRule(control.ChildAppRuleCreate{
+				ChildID:          request.ChildID,
+				ExpectedRevision: request.ExpectedRevision,
+				App:              *request.App,
+			})
+			response = appLimitChangeResponse(rules, err)
+		case "edit_child_app_rule":
+			if request.ChildID == "" || request.ExpectedRevision == "" || request.App == nil {
+				break
+			}
+
+			rules, err := session.EditChildAppRule(control.ChildAppRuleEdit{
 				ChildID:          request.ChildID,
 				ExpectedRevision: request.ExpectedRevision,
 				App:              *request.App,

@@ -316,6 +316,15 @@ func TestRunParentResetAppLimit(t *testing.T) {
 }
 
 func TestRunParentCreateAppRule(t *testing.T) {
+	testRunParentAppRuleFile(t, "-create-app-rule", "create")
+}
+
+func TestRunParentEditAppRule(t *testing.T) {
+	testRunParentAppRuleFile(t, "-edit-app-rule", "edit")
+}
+
+func testRunParentAppRuleFile(t *testing.T, option, action string) {
+	t.Helper()
 	const childID = "S-1-5-21-100-200-300-1002"
 	const revision = "current-revision"
 	const rule = `{"id":"writer","executable_paths":["C:\\School\\writer.exe"],"policy":{"weekday_windows":[{"start":"14:00","end":"24:00"}],"app_limit_minutes":15}}`
@@ -326,11 +335,11 @@ func TestRunParentCreateAppRule(t *testing.T) {
 		wantError bool
 		wantCalls []string
 	}{
-		{name: "valid rule", input: rule, wantCalls: []string{"dial", "password", "login", "create", "close"}},
+		{name: "valid rule", input: rule, wantCalls: []string{"dial", "password", "login", action, "close"}},
 		{name: "invalid JSON", input: `{"id":`, wantError: true},
 		{name: "trailing JSON", input: rule + ` {}`, wantError: true},
 		{name: "stale revision", input: rule, conflict: true, wantError: true,
-			wantCalls: []string{"dial", "password", "login", "create", "close"}},
+			wantCalls: []string{"dial", "password", "login", action, "close"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "app-rule.json")
@@ -339,28 +348,33 @@ func TestRunParentCreateAppRule(t *testing.T) {
 			}
 			var output bytes.Buffer
 			var calls []string
+			apply := func(operation, id, expectedRevision string, app control.AppRuleInput) (control.ChildRules, error) {
+				calls = append(calls, operation)
+				if id != childID || expectedRevision != revision || app.ID != "writer" ||
+					!slices.Equal(app.ExecutablePaths, []string{`C:\School\writer.exe`}) || app.Policy == nil ||
+					app.Policy.AppLimitMinutes == nil || *app.Policy.AppLimitMinutes != 15 ||
+					!slices.Equal(app.Policy.WeekdayWindows, []control.ChildUsageWindow{{Start: "14:00", End: "24:00"}}) {
+					t.Errorf("unexpected %s request: child = %q, revision = %q, app = %+v", operation, id, expectedRevision, app)
+				}
+				if tt.conflict {
+					return control.ChildRules{}, control.ErrChildRulesConflict
+				}
+				return control.ChildRules{ChildID: childID, Revision: "new-revision"}, nil
+			}
 			client := &testParentUsageClient{
 				login: func(context.Context, string) error {
 					calls = append(calls, "login")
 					return nil
 				},
 				createApp: func(_ context.Context, request control.ChildAppRuleCreate) (control.ChildRules, error) {
-					calls = append(calls, "create")
-					app := request.App
-					if request.ChildID != childID || request.ExpectedRevision != revision || app.ID != "writer" ||
-						!slices.Equal(app.ExecutablePaths, []string{`C:\School\writer.exe`}) || app.Policy == nil ||
-						app.Policy.AppLimitMinutes == nil || *app.Policy.AppLimitMinutes != 15 ||
-						!slices.Equal(app.Policy.WeekdayWindows, []control.ChildUsageWindow{{Start: "14:00", End: "24:00"}}) {
-						t.Errorf("unexpected create request: %+v", request)
-					}
-					if tt.conflict {
-						return control.ChildRules{}, control.ErrChildRulesConflict
-					}
-					return control.ChildRules{ChildID: childID, Revision: "new-revision"}, nil
+					return apply("create", request.ChildID, request.ExpectedRevision, request.App)
+				},
+				editApp: func(_ context.Context, request control.ChildAppRuleEdit) (control.ChildRules, error) {
+					return apply("edit", request.ChildID, request.ExpectedRevision, request.App)
 				},
 				close: func() { calls = append(calls, "close") },
 			}
-			args := []string{"-child", childID, "-create-app-rule", path, "-revision", revision}
+			args := []string{"-child", childID, option, path, "-revision", revision}
 			err := runParentUsage(context.Background(), args, time.UTC, &output,
 				func(context.Context, string) (parentUsageClient, error) {
 					calls = append(calls, "dial")
@@ -453,6 +467,7 @@ type testParentUsageClient struct {
 	updateLimit func(context.Context, control.AppLimitUpdate) (control.ChildRules, error)
 	resetLimit  func(context.Context, control.AppLimitReset) (control.ChildRules, error)
 	createApp   func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error)
+	editApp     func(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error)
 	deleteApp   func(context.Context, control.ChildAppRuleDelete) (control.ChildRules, error)
 	close       func()
 }
@@ -483,6 +498,10 @@ func (c *testParentUsageClient) ResetAppLimit(ctx context.Context, request contr
 
 func (c *testParentUsageClient) CreateChildAppRule(ctx context.Context, request control.ChildAppRuleCreate) (control.ChildRules, error) {
 	return c.createApp(ctx, request)
+}
+
+func (c *testParentUsageClient) EditChildAppRule(ctx context.Context, request control.ChildAppRuleEdit) (control.ChildRules, error) {
+	return c.editApp(ctx, request)
 }
 
 func (c *testParentUsageClient) DeleteChildAppRule(ctx context.Context, request control.ChildAppRuleDelete) (control.ChildRules, error) {

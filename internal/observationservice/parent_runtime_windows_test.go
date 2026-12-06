@@ -277,6 +277,17 @@ func TestRunWithParentPipeReturnsWeeklyUsageAndUpdatesChildRules(t *testing.T) {
 	if got := exchange(remove); got.Status != "login_required" || got.Rules != nil {
 		t.Errorf("delete before login = %+v, want login required and no rules", got)
 	}
+	const editedPath = `C:\Games\edited.exe`
+	limit := int64(8)
+	edit := map[string]any{
+		"action": "edit_child_app_rule", "child_id": childID, "expected_revision": second.Rules.Revision,
+		"app": control.AppRuleInput{ID: "a-new", ExecutablePaths: []string{editedPath}, Policy: &control.AppTimePolicyInput{
+			WeekdayWindows: []control.ChildUsageWindow{{Start: "15:00", End: "19:00"}}, AppLimitMinutes: &limit,
+		}},
+	}
+	if got := exchange(edit); got.Status != "login_required" || got.Rules != nil {
+		t.Errorf("edit before login = %+v, want login required and no rules", got)
+	}
 	if got := exchange(map[string]string{"action": "login", "password": password}); got.Status != "ok" {
 		t.Fatalf("parent login after restart returned %q", got.Status)
 	}
@@ -296,6 +307,15 @@ func TestRunWithParentPipeReturnsWeeklyUsageAndUpdatesChildRules(t *testing.T) {
 		removed.Rules.Revision == second.Rules.Revision {
 		t.Fatalf("delete response = %+v (%+v), want rules without z-new and a new revision", removed, removed.Rules)
 	}
+	if got := exchange(edit); got.Status != "rules_conflict" || got.Rules != nil {
+		t.Errorf("stale edit = %+v, want revision conflict and no rules", got)
+	}
+	edit["expected_revision"] = removed.Rules.Revision
+	edited := exchange(edit)
+	if edited.Status != "ok" || edited.Rules == nil || len(edited.Rules.Apps) != 4 ||
+		edited.Rules.Revision == "" || edited.Rules.Revision == removed.Rules.Revision {
+		t.Fatalf("edit response = %+v (%+v), want updated rules and a new revision", edited, edited.Rules)
+	}
 
 	stop()
 	conn, _ = connect()
@@ -303,9 +323,13 @@ func TestRunWithParentPipeReturnsWeeklyUsageAndUpdatesChildRules(t *testing.T) {
 		t.Fatalf("parent login after deletion and restart returned %q", got.Status)
 	}
 	if got := exchange(readRules); got.Status != "ok" || got.Rules == nil || len(got.Rules.Apps) != 4 ||
-		got.Rules.Apps[3].ID != "a-new" || got.Rules.Revision != removed.Rules.Revision {
-		t.Errorf("rules after deletion and restart = %+v (%+v), want the remaining apps and revision %q",
-			got, got.Rules, removed.Rules.Revision)
+		got.Rules.Apps[3].ID != "a-new" || got.Rules.Revision != edited.Rules.Revision {
+		t.Errorf("rules after editing and restart = %+v (%+v), want the remaining apps and revision %q",
+			got, got.Rules, edited.Rules.Revision)
+	} else if app := got.Rules.Apps[3]; len(app.ExecutablePaths) != 1 || app.ExecutablePaths[0] != editedPath ||
+		app.Policy == nil || app.Policy.AppLimitMinutes == nil || *app.Policy.AppLimitMinutes != limit ||
+		len(app.Policy.WeekdayWindows) != 1 || app.Policy.WeekdayWindows[0] != (control.ChildUsageWindow{Start: "15:00", End: "19:00"}) {
+		t.Errorf("edited app after restart = %+v, want the replacement path, eight-minute limit and weekday window", app)
 	}
 }
 

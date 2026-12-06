@@ -124,6 +124,9 @@ func RunWithParentPipe(
 			}).
 		WithChildAppRuleDeletion(func(request control.ChildAppRuleDelete) (control.ChildRules, error) {
 			return activeRules.DeleteChildAppRule(request, store.DeleteAppRule)
+		}).
+		WithChildAppRuleEditing(func(request control.ChildAppRuleEdit) (control.ChildRules, error) {
+			return activeRules.EditChildAppRule(request, store.UpdateAppRule)
 		})
 	go func() {
 		done <- serveParentPipe(runCtx, parentListener, parentLogin, reports)

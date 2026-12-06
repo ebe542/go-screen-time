@@ -110,24 +110,37 @@ func PrepareChildAppRule(
 	return appendChildAppRule(profile, request.App)
 }
 
-func appendChildAppRule(profile managedapps.ChildProfile, input AppRuleInput) (managedapps.ChildProfile, error) {
+func buildChildApp(profile managedapps.ChildProfile, input AppRuleInput) (managedapps.App, error) {
 	if len(input.ExecutablePaths) == 0 {
-		return managedapps.ChildProfile{}, errors.New("app requires an executable path")
+		return managedapps.App{}, errors.New("app requires an executable path")
 	}
 
 	app := managedapps.App{
 		ID:              input.ID,
 		ExecutablePaths: slices.Clone(input.ExecutablePaths),
 	}
-	if input.Policy != nil {
-		if profile.DailyBudget == nil {
-			return managedapps.ChildProfile{}, errors.New("time-limited app requires a daily budget")
-		}
-		var err error
-		app.Policy, err = input.Policy.BuildPolicy(*profile.DailyBudget)
-		if err != nil {
-			return managedapps.ChildProfile{}, err
-		}
+	if input.Policy == nil {
+		return app, nil
+	}
+	if profile.DailyBudget == nil {
+		return managedapps.App{}, errors.New("time-limited app requires a daily budget")
+	}
+
+	access, err := input.Policy.BuildPolicy(*profile.DailyBudget)
+	if err != nil {
+		return managedapps.App{}, err
+	}
+	app.Policy = access
+	return app, nil
+}
+
+func appendChildAppRule(
+	profile managedapps.ChildProfile,
+	input AppRuleInput,
+) (managedapps.ChildProfile, error) {
+	app, err := buildChildApp(profile, input)
+	if err != nil {
+		return managedapps.ChildProfile{}, err
 	}
 
 	profile.Apps = append(profile.Apps, app)
