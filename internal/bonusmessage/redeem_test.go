@@ -12,6 +12,54 @@ import (
 	"github.com/ebe542/go-screen-time/internal/storage/sqlite"
 )
 
+func TestRedeemCompactBonusMessageCreditsOnceAcrossRestart(t *testing.T) {
+	fixture := newRedemptionFixture(t)
+	path := filepath.Join(t.TempDir(), "usage.db")
+	request := BonusRequest{
+		PCID:      "pc-a",
+		ChildID:   "child-a",
+		AppID:     "app-a",
+		Minutes:   17,
+		ExpiresAt: fixture.at.Add(time.Hour),
+	}
+	message, err := IssueCompactBonusMessage(fixture.pcPublic, fixture.parent, request, fixture.at)
+	if err != nil {
+		t.Fatalf("issue compact message: %v", err)
+	}
+	trusted := []*crypto.Key{fixture.parentPub}
+	apps := []string{request.AppID}
+	redeem := func(store *sqlite.Ledger) error {
+		return RedeemCompactBonusMessage(store, message, fixture.pcPrivate, trusted, request.PCID, request.ChildID, apps, fixture.at)
+	}
+	assertCredit := func(store *sqlite.Ledger) {
+		t.Helper()
+		bonuses, err := store.BonusesFor(request.ChildID, request.AppID, fixture.at)
+		if err != nil {
+			t.Fatalf("read credited bonus: %v", err)
+		}
+		if bonuses.App.Granted != 17*time.Minute || bonuses.Shared.Granted != 0 {
+			t.Errorf("credited bonuses = %+v, want 17m for app A only", bonuses)
+		}
+	}
+
+	store := openRedemptionStore(t, path)
+	if err := redeem(store); err != nil {
+		_ = store.Close()
+		t.Fatalf("redeem compact message: %v", err)
+	}
+	assertCredit(store)
+	if err := store.Close(); err != nil {
+		t.Fatalf("close before restart: %v", err)
+	}
+
+	reopened := openRedemptionStore(t, path)
+	t.Cleanup(func() { _ = reopened.Close() })
+	if err := redeem(reopened); err == nil {
+		t.Error("compact message was accepted again after restart")
+	}
+	assertCredit(reopened)
+}
+
 func TestRedeemBonusMessageCreditsOnceAfterReencryptionAndRestart(t *testing.T) {
 	fixture := newRedemptionFixture(t)
 	path := filepath.Join(t.TempDir(), "usage.db")

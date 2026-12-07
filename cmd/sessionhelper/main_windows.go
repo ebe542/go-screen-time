@@ -23,6 +23,17 @@ func main() {
 }
 
 func run() error {
+	if len(os.Args) > 1 && os.Args[1] == "redeem-bonus" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer stop()
+
+		return runRedeemBonus(ctx, os.Args[2:], os.Stdout,
+			func(ctx context.Context, name string) (bonusPipeClient, error) {
+				return observationpipe.Dial(ctx, name)
+			},
+		)
+	}
+
 	dbPath := flag.String("record-db", "", "SQLite file for the foreground usage test")
 	timedPath := flag.String("timed-exe", "", "full path of the time-limited test executable")
 	unrestrictedPath := flag.String("unrestricted-exe", "", "full path of the unrestricted test executable")

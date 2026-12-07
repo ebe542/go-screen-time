@@ -50,32 +50,16 @@ func VerifyBonusMessage(
 		return usage.VerifiedBonusGrant{}, errors.New("missing bonus message verification context")
 	}
 
-	builder := crypto.PGPWithProfile(profile.RFC9580()).Decryption().
-		DecryptionKey(decryptionKey).
-		VerifyTime(at.Unix()).
-		MaxDecompressedMessageSize(maxPayloadSize)
-	for _, parent := range trustedParents {
-		if parent == nil {
-			return usage.VerifiedBonusGrant{}, errors.New("missing parent verification key")
-		}
-		builder.VerificationKey(parent)
-		if err := builder.Error(); err != nil {
-			return usage.VerifiedBonusGrant{}, fmt.Errorf("add parent verification key: %w", err)
-		}
-	}
-	decryptor, err := builder.New()
+	payload, err := decryptAndVerifyBonusPayload(
+		[]byte(strings.TrimSpace(armored)),
+		crypto.Armor,
+		decryptionKey,
+		trustedParents,
+		at,
+	)
 	if err != nil {
-		return usage.VerifiedBonusGrant{}, fmt.Errorf("configure bonus message decryption: %w", err)
+		return usage.VerifiedBonusGrant{}, err
 	}
-	decrypted, err := decryptor.Decrypt([]byte(strings.TrimSpace(armored)), crypto.Armor)
-	if err != nil {
-		return usage.VerifiedBonusGrant{}, fmt.Errorf("decrypt bonus message: %w", err)
-	}
-	if err := decrypted.SignatureError(); err != nil {
-		return usage.VerifiedBonusGrant{}, fmt.Errorf("verify bonus message signature: %w", err)
-	}
-
-	payload := decrypted.Bytes()
 	if len(payload) > maxPayloadSize {
 		return usage.VerifiedBonusGrant{}, errors.New("bonus message payload is too large")
 	}
@@ -112,4 +96,38 @@ func VerifyBonusMessage(
 		AppID:    message.AppID,
 		Duration: time.Duration(message.Minutes) * time.Minute,
 	}, nil
+}
+
+func decryptAndVerifyBonusPayload(
+	message []byte,
+	encoding int8,
+	decryptionKey *crypto.Key,
+	trustedParents []*crypto.Key,
+	at time.Time,
+) ([]byte, error) {
+	builder := crypto.PGPWithProfile(profile.RFC9580()).Decryption().
+		DecryptionKey(decryptionKey).
+		VerifyTime(at.Unix()).
+		MaxDecompressedMessageSize(maxPayloadSize)
+	for _, parent := range trustedParents {
+		if parent == nil {
+			return nil, errors.New("missing parent verification key")
+		}
+		builder.VerificationKey(parent)
+		if err := builder.Error(); err != nil {
+			return nil, fmt.Errorf("add parent verification key: %w", err)
+		}
+	}
+	decryptor, err := builder.New()
+	if err != nil {
+		return nil, fmt.Errorf("configure bonus message decryption: %w", err)
+	}
+	decrypted, err := decryptor.Decrypt(message, encoding)
+	if err != nil {
+		return nil, fmt.Errorf("decrypt bonus message: %w", err)
+	}
+	if err := decrypted.SignatureError(); err != nil {
+		return nil, fmt.Errorf("verify bonus message signature: %w", err)
+	}
+	return decrypted.Bytes(), nil
 }

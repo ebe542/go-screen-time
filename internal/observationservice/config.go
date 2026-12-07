@@ -16,6 +16,13 @@ import (
 type profileConfig struct {
 	Children []childConfig       `json:"children"`
 	Parents  *parentAccessConfig `json:"parents"`
+	Bonus    *bonusConfig        `json:"bonus"`
+}
+
+type bonusConfig struct {
+	PCID                  string   `json:"pc_id"`
+	PCPrivateKeyFile      string   `json:"pc_private_key_file"`
+	TrustedParentKeyFiles []string `json:"trusted_parent_key_files"`
 }
 
 type parentAccessConfig struct {
@@ -46,22 +53,32 @@ func LoadRegistry(reader io.Reader) (*managedapps.Registry, error) {
 	return registry, err
 }
 
-// LoadServiceConfig loads child allowlists and optional parent access.
 func LoadServiceConfig(reader io.Reader) (*managedapps.Registry, *control.ParentLogin, error) {
+	config, err := decodeServiceConfig(reader)
+	if err != nil {
+		return nil, nil, err
+	}
+	return buildServiceConfig(config)
+}
+
+func decodeServiceConfig(reader io.Reader) (profileConfig, error) {
 	decoder := json.NewDecoder(reader)
 	decoder.DisallowUnknownFields()
 
 	var config profileConfig
 	if err := decoder.Decode(&config); err != nil {
-		return nil, nil, fmt.Errorf("decode service configuration: %w", err)
+		return profileConfig{}, fmt.Errorf("decode service configuration: %w", err)
 	}
 	if err := decoder.Decode(new(any)); err != io.EOF {
-		return nil, nil, errors.New("expected a single JSON configuration document")
+		return profileConfig{}, errors.New("expected a single JSON configuration document")
 	}
 	if config.Children == nil {
-		return nil, nil, errors.New("configuration requires a children array")
+		return profileConfig{}, errors.New("configuration requires a children array")
 	}
+	return config, nil
+}
 
+func buildServiceConfig(config profileConfig) (*managedapps.Registry, *control.ParentLogin, error) {
 	profiles := make([]managedapps.ChildProfile, 0, len(config.Children))
 	for _, child := range config.Children {
 		profile, err := child.buildProfile()

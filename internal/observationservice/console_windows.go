@@ -41,13 +41,18 @@ func RunWithParentPipe(
 	if err != nil {
 		return fmt.Errorf("open child profiles: %w", err)
 	}
-	registry, parentLogin, loadErr := LoadServiceConfig(config)
+	settings, loadErr := decodeServiceConfig(config)
 	closeErr := config.Close()
 	if loadErr != nil {
 		return fmt.Errorf("load child profiles: %w", loadErr)
 	}
 	if closeErr != nil {
 		return fmt.Errorf("close child profiles: %w", closeErr)
+	}
+
+	registry, parentLogin, err := buildServiceConfig(settings)
+	if err != nil {
+		return fmt.Errorf("load child profiles: %w", err)
 	}
 
 	store, err := sqlite.Open(dbPath, location)
@@ -80,6 +85,16 @@ func RunWithParentPipe(
 	if err != nil {
 		return fmt.Errorf("start access controller: %w", err)
 	}
+
+	var redeem func(observationpipe.PeerIdentity, []byte, time.Time) error
+	if settings.Bonus != nil {
+		pcKey, trustedParents, err := loadBonusKeys(*settings.Bonus, configPath)
+		if err != nil {
+			return err
+		}
+		redeem = newBonusRedemptionHandler(store, activeRules, settings.Bonus.PCID, pcKey, trustedParents)
+	}
+
 	listener, err := observationpipe.Listen(pipeName)
 	if err != nil {
 		return fmt.Errorf("listen for session helpers: %w", err)
@@ -102,7 +117,7 @@ func RunWithParentPipe(
 	}
 	intake := control.NewObservationIntake(controller)
 	if parentListener == nil {
-		return Serve(ctx, listener, intake, activeConsoleSession, time.Now, report)
+		return ServeWithBonusRedemption(ctx, listener, intake, activeConsoleSession, time.Now, report, redeem)
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
@@ -110,7 +125,7 @@ func RunWithParentPipe(
 
 	done := make(chan error, 2)
 	go func() {
-		done <- Serve(runCtx, listener, intake, activeConsoleSession, time.Now, report)
+		done <- ServeWithBonusRedemption(runCtx, listener, intake, activeConsoleSession, time.Now, report, redeem)
 	}()
 	reports := control.NewParentUsageReports(location, store.DailyUsage, store.WeeklyUsage).
 		WithChildProfiles(func(sid string) (managedapps.ChildProfile, bool) {

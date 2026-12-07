@@ -12,6 +12,60 @@ import (
 	"github.com/ebe542/go-screen-time/internal/usage"
 )
 
+func TestVerifyCompactBonusMessageRejectsInvalidMessages(t *testing.T) {
+	fixture := newRedemptionFixture(t)
+	otherParent, _ := testKeyPair(t, fixture.pgp, "unknown-parent")
+	request := BonusRequest{
+		PCID:      "family-pc",
+		ChildID:   "child",
+		AppID:     "writer",
+		Minutes:   15,
+		ExpiresAt: fixture.at.Add(time.Hour),
+	}
+	message, err := IssueCompactBonusMessage(fixture.pcPublic, fixture.parent, request, fixture.at)
+	if err != nil {
+		t.Fatalf("issue compact message: %v", err)
+	}
+	untrusted, err := IssueCompactBonusMessage(fixture.pcPublic, otherParent, request, fixture.at)
+	if err != nil {
+		t.Fatalf("issue compact message from unknown parent: %v", err)
+	}
+	tampered := append([]byte(nil), message...)
+	tampered[len(tampered)-1] ^= 1
+	trusted := []*crypto.Key{fixture.parentPub}
+	apps := []string{request.AppID}
+	if _, err := VerifyCompactBonusMessage(message, fixture.pcPrivate, trusted, request.PCID, request.ChildID, apps, fixture.at); err != nil {
+		t.Fatalf("verify unmodified compact message: %v", err)
+	}
+
+	for _, tt := range []struct {
+		name    string
+		message []byte
+		pcID    string
+		childID string
+		apps    []string
+		at      time.Time
+		wantErr string
+	}{
+		{"wrong PC", message, "other-pc", request.ChildID, apps, fixture.at, "different PC or child"},
+		{"wrong child", message, request.PCID, "other-child", apps, fixture.at, "different PC or child"},
+		{"unknown app", message, request.PCID, request.ChildID, []string{"calc"}, fixture.at, "unknown app"},
+		{"unknown parent", untrusted, request.PCID, request.ChildID, apps, fixture.at, "verify bonus message signature"},
+		{"expired at deadline", message, request.PCID, request.ChildID, apps, request.ExpiresAt, "expired deadline"},
+		{"tampered message", tampered, request.PCID, request.ChildID, apps, fixture.at, "decrypt bonus message"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			grant, err := VerifyCompactBonusMessage(tt.message, fixture.pcPrivate, trusted, tt.pcID, tt.childID, tt.apps, tt.at)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("verification error = %v, want %q", err, tt.wantErr)
+			}
+			if grant != (usage.VerifiedBonusGrant{}) {
+				t.Errorf("grant = %+v, want no grant", grant)
+			}
+		})
+	}
+}
+
 func TestVerifyBonusMessage(t *testing.T) {
 	pgp := crypto.PGPWithProfile(profile.RFC9580())
 	pcPrivate, pcPublic := testKeyPair(t, pgp, "pc")

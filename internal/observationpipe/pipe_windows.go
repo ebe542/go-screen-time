@@ -201,32 +201,115 @@ func readFrame(ctx context.Context, conn net.Conn) ([]byte, error) {
 	return payload, nil
 }
 
-// Read returns a complete observation and its Windows-authenticated identity.
-// A read error ends the stream and the caller should close the receiver.
-func (r *Receiver) Read(ctx context.Context) (PeerIdentity, tracking.Observation, error) {
+// HelperRequest contains one foreground observation or one bonus message.
+type HelperRequest struct {
+	Observation *tracking.Observation
+	Bonus       []byte
+}
+
+const bonusRequestKind = "redeem_bonus"
+
+type bonusRequestFrame struct {
+	Kind  string `json:"kind"`
+	Bonus []byte `json:"bonus"`
+}
+
+type bonusReplyFrame struct {
+	Accepted *bool `json:"accepted"`
+}
+
+// SendBonus writes the contents of a bonus file to the service.
+func (s *Sender) SendBonus(ctx context.Context, message []byte) error {
+	if len(message) == 0 {
+		return errors.New("empty bonus message")
+	}
+	return writeFrame(ctx, s.conn, bonusRequestFrame{
+		Kind:  bonusRequestKind,
+		Bonus: message,
+	})
+}
+
+// ReadRequest reads a helper request and authenticates its Windows peer.
+func (r *Receiver) ReadRequest(ctx context.Context) (PeerIdentity, HelperRequest, error) {
 	payload, err := readFrame(ctx, r.conn)
 	if err != nil {
-		return PeerIdentity{}, tracking.Observation{}, err
+		return PeerIdentity{}, HelperRequest{}, err
 	}
 
 	handle, ok := r.conn.(interface{ Fd() uintptr })
 	if !ok {
-		return PeerIdentity{}, tracking.Observation{}, errors.New("pipe handle unavailable")
+		return PeerIdentity{}, HelperRequest{}, errors.New("pipe handle unavailable")
 	}
 	peer, err := readPipePeer(windows.Handle(handle.Fd()))
 	if err != nil {
+		return PeerIdentity{}, HelperRequest{}, err
+	}
+
+	var header struct {
+		Kind string `json:"kind"`
+	}
+	if err := json.Unmarshal(payload, &header); err != nil {
+		return PeerIdentity{}, HelperRequest{}, fmt.Errorf("decode helper request: %w", err)
+	}
+
+	switch header.Kind {
+	case bonusRequestKind:
+		var frame bonusRequestFrame
+		if err := json.Unmarshal(payload, &frame); err != nil {
+			return PeerIdentity{}, HelperRequest{}, fmt.Errorf("decode bonus request: %w", err)
+		}
+		if len(frame.Bonus) == 0 {
+			return PeerIdentity{}, HelperRequest{}, errors.New("empty bonus message")
+		}
+		return peer, HelperRequest{Bonus: frame.Bonus}, nil
+
+	case "":
+		var observation tracking.Observation
+		if err := json.Unmarshal(payload, &observation); err != nil {
+			return PeerIdentity{}, HelperRequest{}, fmt.Errorf("decode observation: %w", err)
+		}
+		if observation.SID != peer.SID || observation.SessionID != peer.SessionID {
+			return PeerIdentity{}, HelperRequest{}, errors.New("observation identity does not match Windows peer")
+		}
+		return peer, HelperRequest{Observation: &observation}, nil
+
+	default:
+		return PeerIdentity{}, HelperRequest{}, errors.New("unknown helper request kind")
+	}
+}
+
+// Read returns an observation and its Windows-authenticated identity.
+// A read error ends the stream and the caller should close the receiver.
+func (r *Receiver) Read(ctx context.Context) (PeerIdentity, tracking.Observation, error) {
+	peer, request, err := r.ReadRequest(ctx)
+	if err != nil {
 		return PeerIdentity{}, tracking.Observation{}, err
 	}
-
-	var observation tracking.Observation
-	if err := json.Unmarshal(payload, &observation); err != nil {
-		return PeerIdentity{}, tracking.Observation{}, fmt.Errorf("decode observation: %w", err)
+	if request.Observation == nil {
+		return PeerIdentity{}, tracking.Observation{}, errors.New("expected an observation request")
 	}
-	if observation.SID != peer.SID || observation.SessionID != peer.SessionID {
-		return PeerIdentity{}, tracking.Observation{}, errors.New("observation identity does not match Windows peer")
-	}
+	return peer, *request.Observation, nil
+}
 
-	return peer, observation, nil
+// ReplyBonus reports whether the service redeemed the bonus message.
+func (r *Receiver) ReplyBonus(ctx context.Context, accepted bool) error {
+	return writeFrame(ctx, r.conn, bonusReplyFrame{Accepted: &accepted})
+}
+
+// ReadBonusResult reads the service response to a bonus request.
+func (s *Sender) ReadBonusResult(ctx context.Context) (bool, error) {
+	payload, err := readFrame(ctx, s.conn)
+	if err != nil {
+		return false, err
+	}
+	var reply bonusReplyFrame
+	if err := json.Unmarshal(payload, &reply); err != nil {
+		return false, fmt.Errorf("decode bonus reply: %w", err)
+	}
+	if reply.Accepted == nil {
+		return false, errors.New("bonus reply is missing its result")
+	}
+	return *reply.Accepted, nil
 }
 
 func withPipeDeadline(

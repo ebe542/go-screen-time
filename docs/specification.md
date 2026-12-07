@@ -235,6 +235,8 @@ When the service shows `Running`, sign in to the child account and start the hel
 
 The first release requires automated service installation, service startup and recovery, child helper startup, and creation and repair of the per-user toast shortcut. Complete the reboot and shortcut repair checks below before publishing the first release.
 
+The first release also requires offline bonus redemption and executable allowlist enforcement. A parent must be able to issue a signed, encrypted bonus message on a separate device and send it to the child for redemption on the target PC without a network connection between the two devices. Verify that a valid message can be redeemed once and that redemption works after a service restart. Verify that an executable outside the child's allowlist is blocked at launch while Windows sign-in, sign-out, the desktop, and approved apps remain usable.
+
 Configure the Windows Service Control Manager to start `GoScreenTime` automatically at boot and restart it after an unexpected failure. Register `sessionhelper` to start at sign-in for each configured child account. The helper should reconnect if it starts before the service is ready or if the service restarts. Windows should run the helper in the child's interactive session.
 
 Create the Start menu shortcut with AppUserModelID `GoScreenTime.SessionHelper` for each child account. The installation or sign-in setup should verify the shortcut and repair it if it is missing or points to an outdated helper. Repeating the setup should keep a single shortcut. Verify the setup by rebooting, signing in as a child, and checking that a previously exhausted limit still applies without manually starting either program. Remove the test shortcut and verify that the setup restores it and that a warning toast appears.
@@ -544,6 +546,151 @@ The developer also confirmed that changes made to a stored app with `-edit-app-r
 In a local app bonus smoke test, the app reached its original limit, became usable again after the parent granted bonus time, and was closed after the additional time ran out. The session helper logged an advance warning, but the developer did not see a toast banner during this run. Notification delivery remains unverified for this scenario.
 
 The Start menu app ID was missing under the child account. Repeating the shortcut setup made `GoScreenTime.SessionHelper` visible again in `Get-StartApps`. A visible toast after this repair remained to be verified.
+
+### Offline bonus file smoke test
+
+Use the registered `GoScreenTime` service and a standard child account. Choose a time-limited app with an allowed usage window and enough shared time to exercise its individual limit. This test uses one app-specific minute and a fresh message that expires after 30 minutes.
+
+Build the service and helper from the repository root in Git Bash. Install or update them using the [Windows service instructions](#install-and-run-the-windows-service). In administrator PowerShell, inspect the registered paths and confirm the service runs as `NT AUTHORITY\LocalService`.
+
+```powershell
+Get-CimInstance Win32_Service -Filter "Name='GoScreenTime'" |
+    Format-List State, StartName, PathName
+```
+
+#### Generate disposable keys
+
+On the issuing PC, open PowerShell in the repository root. Run the following commands, then save the generator as `generate.go` in `$keys`. It uses the same OpenPGP profile as the application and creates four test key files. Use the generator once per directory. The private keys are unencrypted test keys. Keep the directory out of the repository, shared folders and cloud sync.
+
+```powershell
+$keys = Join-Path $env:LOCALAPPDATA 'GoScreenTimeBonusSmoke'
+New-Item -ItemType Directory -Path $keys -ErrorAction Stop | Out-Null
+```
+
+```go
+package main
+
+import (
+	"log"
+	"os"
+	"path/filepath"
+
+	"github.com/ProtonMail/gopenpgp/v3/crypto"
+	"github.com/ProtonMail/gopenpgp/v3/profile"
+)
+
+func main() {
+	if len(os.Args) != 2 {
+		log.Fatal("supply the test key directory")
+	}
+	pgp := crypto.PGPWithProfile(profile.RFC9580())
+	for _, name := range []string{"pc", "parent"} {
+		private, err := pgp.KeyGeneration().AddUserId(name, name+"@example.invalid").New().GenerateKey()
+		if err != nil {
+			log.Fatal(err)
+		}
+		public, err := private.ToPublic()
+		if err != nil {
+			log.Fatal(err)
+		}
+		writeKey(filepath.Join(os.Args[1], name+".asc"), private)
+		writeKey(filepath.Join(os.Args[1], name+".pub.asc"), public)
+	}
+}
+
+func writeKey(path string, key *crypto.Key) {
+	armored, err := key.Armor()
+	if err != nil {
+		log.Fatal(err)
+	}
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		log.Fatal(err)
+	}
+	_, writeErr := file.WriteString(armored)
+	closeErr := file.Close()
+	if writeErr != nil {
+		log.Fatal(writeErr)
+	}
+	if closeErr != nil {
+		log.Fatal(closeErr)
+	}
+}
+```
+
+```powershell
+go run (Join-Path $keys 'generate.go') $keys
+if ($LASTEXITCODE -ne 0) { throw 'Test key generation failed.' }
+```
+
+#### Configure the target PC
+
+In administrator PowerShell, set `$config` to the registered `-config` path and `$keys` to the absolute path where the test keys are available. With a separate administrator account, `$env:LOCALAPPDATA` points to the administrator's profile, so use the absolute path printed by `$keys` in the issuing shell. For a separate target PC, transfer `pc.asc` securely and bring `parent.pub.asc`. The issuer uses `pc.pub.asc` and keeps `parent.asc` private. Keep the service's key files beside the configuration in an administrator-controlled directory readable by `LocalService`. Confirm that standard users have no access to the private key.
+
+```powershell
+$config = Join-Path $env:ProgramData 'GoScreenTime\profiles.json'
+$configDir = Split-Path -Parent $config
+icacls.exe $configDir
+```
+
+For a fresh bonus configuration, back up the active profile and copy the two service-side keys. The following block stops if one of the destination names already exists.
+
+```powershell
+foreach ($name in 'pc.asc', 'parent.pub.asc') {
+    if (Test-Path -LiteralPath (Join-Path $configDir $name)) {
+        throw "A key file already exists in the service directory ($name)."
+    }
+}
+$profileBackup = "$config.before-bonus-$(Get-Date -Format 'yyyyMMdd-HHmmss').bak"
+Copy-Item -LiteralPath $config -Destination $profileBackup -ErrorAction Stop
+foreach ($name in 'pc.asc', 'parent.pub.asc') {
+    Copy-Item -LiteralPath (Join-Path $keys $name) -Destination (Join-Path $configDir $name) -ErrorAction Stop
+}
+```
+
+Add this top-level property to the active JSON profile, keeping its existing `children` and any `parents` configuration. Relative key paths are resolved from the directory containing the profile.
+
+```json
+"bonus": {
+  "pc_id": "family-pc-smoke",
+  "pc_private_key_file": "pc.asc",
+  "trusted_parent_key_files": ["parent.pub.asc"]
+}
+```
+
+Stop the interactive helper with `Ctrl+C` before restarting the service. In administrator PowerShell, run `Restart-Service -Name GoScreenTime -ErrorAction Stop` and confirm `Get-Service -Name GoScreenTime` reports `Running`. Start the interactive helper again in the child account as described in the installation instructions.
+
+#### Issue and redeem the file
+
+In PowerShell on the issuing PC, set `$childSid` to the SID from the child's `whoami /user` output and `$appId` to the app ID in the active rules. Run from the repository root. Use a fresh output filename if the earlier file already exists.
+
+```powershell
+$childSid = '<child Windows SID>'
+$appId = 'writer-smoke'
+$bonusFile = Join-Path $keys 'writer-smoke.gstbonus'
+$issueArgs = @(
+    '-pc-key', (Join-Path $keys 'pc.pub.asc'),
+    '-parent-key', (Join-Path $keys 'parent.asc'),
+    '-pc', 'family-pc-smoke', '-child', $childSid, '-app', $appId,
+    '-minutes', '1', '-valid-for', '30m', '-out', $bonusFile
+)
+go run ./cmd/screentime-parent issue-bonus @issueArgs
+if ($LASTEXITCODE -ne 0) { throw 'Bonus issuance failed.' }
+```
+
+Transfer only the `.gstbonus` file to the child, for example as a messenger file attachment. Save it in the child's Downloads directory. With the interactive helper running, let the app exhaust its individual limit. In a separate normal PowerShell terminal in the child account, run:
+
+```powershell
+$helper = Join-Path $env:ProgramFiles 'GoScreenTime\sessionhelper.exe'
+$bonusFile = Join-Path $env:USERPROFILE 'Downloads\writer-smoke.gstbonus'
+& $helper redeem-bonus $bonusFile
+```
+
+Expect `Bonus redeemed.` and exit code `0`. The app should reopen and run until the additional minute of foreground use runs out. Run the same command again before the message expires. Expect `bonus was not redeemed` and a nonzero exit code. Restart the service, relaunch the interactive helper and repeat the same command before expiry to verify that SQLite retains the rejection across restart. Keep the same database throughout the test. For a custom service pipe, pass `-pipe '<pipe name>'` before `$bonusFile`.
+
+In a live smoke test, the service accepted the `.gstbonus` file and reported `Bonus redeemed.`. The app ran until the bonus time ran out. The same file was rejected both before and after a service restart, while the message was still valid and the service used the same SQLite database.
+
+To revert the test configuration, restore the saved profile and restart the service. Any bonus already credited remains in the SQLite database. Remove disposable private key files from the issuer and target PC when the test is finished.
 
 ## Acceptance criteria
 

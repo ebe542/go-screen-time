@@ -56,17 +56,9 @@ func IssueBonusMessage(
 		return "", errors.New("bonus message payload is too large")
 	}
 
-	encryptor, err := crypto.PGPWithProfile(profile.RFC9580()).Encryption().
-		Recipient(recipient).
-		SigningKey(signer).
-		EncryptionTime(at.Unix()).
-		New()
+	message, err := signAndEncryptBonusPayload(recipient, signer, payload, at)
 	if err != nil {
-		return "", fmt.Errorf("configure bonus message encryption: %w", err)
-	}
-	message, err := encryptor.Encrypt(payload)
-	if err != nil {
-		return "", fmt.Errorf("sign and encrypt bonus message: %w", err)
+		return "", err
 	}
 	armored, err := message.ArmorBytes()
 	if err != nil {
@@ -77,4 +69,24 @@ func IssueBonusMessage(
 	}
 
 	return string(armored), nil
+}
+
+func signAndEncryptBonusPayload(
+	recipient, signer *crypto.Key,
+	payload []byte,
+	at time.Time,
+) (*crypto.PGPMessage, error) {
+	encryptor, err := crypto.PGPWithProfile(profile.RFC9580()).Encryption().
+		Recipient(recipient).
+		SigningKey(signer).
+		EncryptionTime(at.Unix()).
+		New()
+	if err != nil {
+		return nil, fmt.Errorf("configure bonus message encryption: %w", err)
+	}
+	message, err := encryptor.Encrypt(payload)
+	if err != nil {
+		return nil, fmt.Errorf("sign and encrypt bonus message: %w", err)
+	}
+	return message, nil
 }

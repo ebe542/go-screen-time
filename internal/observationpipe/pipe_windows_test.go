@@ -1,6 +1,7 @@
 package observationpipe
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -14,6 +15,58 @@ import (
 
 	"github.com/ebe542/go-screen-time/internal/tracking"
 )
+
+func TestNamedPipeDeliversBonusRequestWithWindowsIdentity(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	sender, receiver := connectTestPipe(t, ctx)
+	wantPeer := currentTestPeer(t)
+	message := []byte{0xc1, 0x00, 0xff, 0x0a, 0x80}
+	for _, accepted := range []bool{false, true} {
+		if err := sender.SendBonus(ctx, message); err != nil {
+			t.Fatalf("send bonus request: %v", err)
+		}
+		peer, request, err := receiver.ReadRequest(ctx)
+		if err != nil {
+			t.Fatalf("read bonus request: %v", err)
+		}
+		if peer != wantPeer {
+			t.Errorf("Windows peer = %+v, want %+v", peer, wantPeer)
+		}
+		if !bytes.Equal(request.Bonus, message) {
+			t.Errorf("bonus bytes = %x, want %x", request.Bonus, message)
+		}
+		if request.Observation != nil {
+			t.Error("bonus request included an observation")
+		}
+		if err := receiver.ReplyBonus(ctx, accepted); err != nil {
+			t.Fatalf("reply to bonus request: %v", err)
+		}
+		got, err := sender.ReadBonusResult(ctx)
+		if err != nil {
+			t.Fatalf("read bonus reply: %v", err)
+		}
+		if got != accepted {
+			t.Errorf("bonus accepted = %t, want %t", got, accepted)
+		}
+	}
+
+	observation := testObservation(wantPeer)
+	if err := sender.Send(ctx, observation); err != nil {
+		t.Fatalf("send observation on the same connection: %v", err)
+	}
+	peer, request, err := receiver.ReadRequest(ctx)
+	if err != nil {
+		t.Fatalf("read observation request: %v", err)
+	}
+	if peer != wantPeer || request.Observation == nil || request.Bonus != nil {
+		t.Fatalf("observation request returned peer %+v and request %+v", peer, request)
+	}
+	if request.Observation.ExecutablePath != observation.ExecutablePath {
+		t.Errorf("observation path = %q, want %q", request.Observation.ExecutablePath, observation.ExecutablePath)
+	}
+}
 
 func TestNamedPipeDeliversObservationWithWindowsIdentity(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

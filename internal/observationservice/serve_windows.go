@@ -27,13 +27,16 @@ type Report struct {
 type pipeEvent struct {
 	connectionID uint64
 	peer         observationpipe.PeerIdentity
-	observation  tracking.Observation
-	reply        chan control.Decision
+	request      observationpipe.HelperRequest
+	reply        chan pipeReply
 	err          error
 }
 
-// Serve processes observations until the context is cancelled or a
-// listener, session selection, or controller operation fails.
+type pipeReply struct {
+	decision control.Decision
+	accepted bool
+}
+
 func Serve(
 	ctx context.Context,
 	listener *observationpipe.Listener,
@@ -41,6 +44,19 @@ func Serve(
 	activeSession func() (string, error),
 	now func() time.Time,
 	report func(Report),
+) error {
+	return ServeWithBonusRedemption(ctx, listener, intake, activeSession, now, report, nil)
+}
+
+// ServeWithBonusRedemption handles observations and optional bonus requests.
+func ServeWithBonusRedemption(
+	ctx context.Context,
+	listener *observationpipe.Listener,
+	intake *control.ObservationIntake,
+	activeSession func() (string, error),
+	now func() time.Time,
+	report func(Report),
+	redeem func(observationpipe.PeerIdentity, []byte, time.Time) error,
 ) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup
@@ -84,6 +100,11 @@ func Serve(
 				return err
 			}
 			at := now()
+			if event.request.Bonus != nil {
+				accepted := redeem != nil && redeem(event.peer, event.request.Bonus, at) == nil
+				event.reply <- pipeReply{accepted: accepted}
+				continue
+			}
 			sessionID, err := activeSession()
 			if err != nil {
 				return fmt.Errorf("read active console session: %w", err)
@@ -120,13 +141,13 @@ func Serve(
 				registered[event.connectionID] = true
 			}
 
-			observation := event.observation
+			observation := *event.request.Observation
 			observation.At = at
 			decision, err := intake.AcceptWithWarning(event.connectionID, observation)
 			if err != nil {
 				return fmt.Errorf("process foreground observation: %w", err)
 			}
-			event.reply <- decision
+			event.reply <- pipeReply{decision: decision}
 			if report != nil {
 				report(Report{
 					ConnectionID: event.connectionID,
@@ -148,12 +169,12 @@ func readHelper(
 
 	var firstPeer observationpipe.PeerIdentity
 	for {
-		peer, observation, err := receiver.Read(ctx)
+		peer, request, err := receiver.ReadRequest(ctx)
 		if err == nil {
 			if firstPeer == (observationpipe.PeerIdentity{}) {
 				firstPeer = peer
 			} else if peer != firstPeer {
-				err = errors.New("Windows identity changed on an existing observation connection")
+				err = errors.New("windows identity changed on an existing observation connection")
 			}
 		}
 		if err != nil {
@@ -161,26 +182,31 @@ func readHelper(
 			return
 		}
 
-		reply := make(chan control.Decision, 1)
+		reply := make(chan pipeReply, 1)
 		if !sendPipeEvent(ctx, events, pipeEvent{
 			connectionID: id,
 			peer:         peer,
-			observation:  observation,
+			request:      request,
 			reply:        reply,
 		}) {
 			return
 		}
 
-		var decision control.Decision
+		var result pipeReply
 		select {
 		case <-ctx.Done():
 			return
-		case decision = <-reply:
+		case result = <-reply:
 		}
 
 		writeCtx, cancelWrite := context.WithTimeout(ctx, 5*time.Second)
-		err = receiver.Reply(writeCtx, decision)
+		if request.Bonus != nil {
+			err = receiver.ReplyBonus(writeCtx, result.accepted)
+		} else {
+			err = receiver.Reply(writeCtx, result.decision)
+		}
 		cancelWrite()
+
 		if err != nil {
 			sendPipeEvent(ctx, events, pipeEvent{connectionID: id, err: err})
 			return

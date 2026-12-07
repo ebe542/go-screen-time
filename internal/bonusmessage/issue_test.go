@@ -9,6 +9,82 @@ import (
 	"github.com/ProtonMail/gopenpgp/v3/crypto"
 )
 
+func TestBonusMessageSizes(t *testing.T) {
+	fixture := newRedemptionFixture(t)
+	secondParent, _ := testKeyPair(t, fixture.pgp, "second-parent")
+	for _, tt := range []struct {
+		name    string
+		appID   string
+		minutes int64
+	}{
+		{name: "shared", minutes: 5},
+		{name: "app", appID: "writer", minutes: 15},
+		{name: "long app ID", appID: "example-longer-application-id", minutes: 120},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			request := BonusRequest{
+				PCID: "b02bc15c-91d1-438a-9206-988970169e91", ChildID: "S-1-5-21-1000000000-2000000000-3000000000-1002",
+				AppID: tt.appID, Minutes: tt.minutes, ExpiresAt: fixture.at.Add(time.Hour),
+			}
+			for i, signer := range []*crypto.Key{fixture.parent, secondParent} {
+				armored, err := IssueBonusMessage(fixture.pcPublic, signer, request, fixture.at)
+				if err != nil {
+					t.Fatalf("issue message: %v", err)
+				}
+				message, err := crypto.NewPGPMessageFromArmored(armored)
+				if err != nil {
+					t.Fatalf("read binary OpenPGP message: %v", err)
+				}
+				size := len(message.Bytes())
+				if size == 0 || size >= len(armored) {
+					t.Fatalf("binary size = %d, armored size = %d", size, len(armored))
+				}
+				t.Logf("parent %d: binary=%d bytes, armored=%d bytes", i+1, size, len(armored))
+			}
+		})
+	}
+}
+
+func TestCompactBonusMessagesHaveFixedSize(t *testing.T) {
+	fixture := newRedemptionFixture(t)
+	secondParent, secondPublic := testKeyPair(t, fixture.pgp, "second-parent")
+	trusted := []*crypto.Key{fixture.parentPub, secondPublic}
+	const pcID = "b02bc15c-91d1-438a-9206-988970169e91"
+	const childID = "S-1-5-21-1000000000-2000000000-3000000000-1002"
+	apps := []string{"writer", "example-longer-application-id"}
+	requests := []BonusRequest{
+		{PCID: pcID, ChildID: childID, Minutes: 5, ExpiresAt: fixture.at.Add(time.Hour)},
+		{PCID: pcID, ChildID: childID, AppID: apps[0], Minutes: 15, ExpiresAt: fixture.at.Add(2 * time.Hour)},
+		{PCID: pcID, ChildID: childID, AppID: apps[1], Minutes: 120, ExpiresAt: fixture.at.Add(24 * time.Hour)},
+	}
+	var expectedSize int
+	seen := make(map[string]bool)
+	for _, request := range requests {
+		for i, signer := range []*crypto.Key{fixture.parent, secondParent} {
+			message, err := IssueCompactBonusMessage(fixture.pcPublic, signer, request, fixture.at)
+			if err != nil {
+				t.Fatalf("issue compact message: %v", err)
+			}
+			if expectedSize == 0 {
+				expectedSize = len(message)
+			}
+			if size := len(message); size == 0 || size != expectedSize || size >= 683 {
+				t.Errorf("compact size = %d bytes, want a fixed size of %d and smaller than the 683-byte baseline", size, expectedSize)
+			}
+			grant, err := VerifyCompactBonusMessage(message, fixture.pcPrivate, trusted, pcID, childID, apps, fixture.at)
+			if err != nil {
+				t.Fatalf("verify compact message: %v", err)
+			}
+			if grant.ChildID != childID || grant.AppID != request.AppID || grant.Duration != time.Duration(request.Minutes)*time.Minute ||
+				grant.ID == "" || seen[grant.ID] {
+				t.Errorf("verified grant = %+v, want the requested scope, duration and a unique ID", grant)
+			}
+			seen[grant.ID] = true
+			t.Logf("parent %d, app %q: compact=%d bytes", i+1, request.AppID, len(message))
+		}
+	}
+}
+
 func TestIssueBonusMessageFromBothParents(t *testing.T) {
 	fixture := newRedemptionFixture(t)
 	secondParent, secondParentPublic := testKeyPair(t, fixture.pgp, "second-parent")

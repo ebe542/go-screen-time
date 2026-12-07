@@ -41,7 +41,9 @@ func main() {
 
 	args := os.Args[1:]
 	var err error
-	if len(args) > 0 && args[0] == "hash-password" {
+	if len(args) > 0 && args[0] == "issue-bonus" {
+		err = runIssueBonus(args[1:], time.Now(), os.Stdout)
+	} else if len(args) > 0 && args[0] == "hash-password" {
 		if len(args) != 1 {
 			err = errors.New("usage: screentime-parent hash-password")
 		} else {
