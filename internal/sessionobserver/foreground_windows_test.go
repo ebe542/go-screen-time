@@ -3,14 +3,84 @@ package sessionobserver
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
 var _ ForegroundSource = WindowsForegroundSource{}
+
+func TestInspectWindowForCloseDetectsOwnedModalDialog(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	const wsPopup = 0x80000000
+	const wsDisabled = 0x08000000
+	class, err := windows.UTF16PtrFromString("STATIC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newWindow := func(style, owner uintptr) uintptr {
+		t.Helper()
+		handle, _, callErr := createWindow.Call(0, uintptr(unsafe.Pointer(class)), 0, style,
+			0, 0, 100, 100, owner, 0, 0, 0)
+		if handle == 0 {
+			t.Fatalf("create test window: %v", callErr)
+		}
+		return handle
+	}
+	mainHandle := newWindow(wsPopup|wsDisabled, 0)
+	defer destroyWindow.Call(mainHandle)
+	dialogHandle := newWindow(wsPopup, mainHandle)
+	defer destroyWindow.Call(dialogHandle)
+	otherHandle := newWindow(wsPopup, 0)
+	defer destroyWindow.Call(otherHandle)
+	modelessHandle := newWindow(wsPopup, otherHandle)
+	defer destroyWindow.Call(modelessHandle)
+
+	process, err := foregroundProcessForPID(uint32(os.Getpid()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := func(handle uintptr) WindowTarget {
+		window := process.Target
+		window.Handle = handle
+		return window
+	}
+	for _, tt := range []struct {
+		name   string
+		window uintptr
+		owner  uintptr
+		modal  bool
+	}{
+		{"modal dialog", dialogHandle, mainHandle, true},
+		{"disabled main window", mainHandle, mainHandle, true},
+		{"independent window", otherHandle, otherHandle, false},
+		{"modeless popup", modelessHandle, modelessHandle, false},
+	} {
+		owner, modal, err := InspectWindowForClose(target(tt.window))
+		if err != nil || modal != tt.modal || !owner.Matches(target(tt.owner)) {
+			t.Errorf("%s: owner = %+v, modal = %t, error = %v, want owner %+v and modal = %t",
+				tt.name, owner, modal, err, target(tt.owner), tt.modal)
+		}
+	}
+
+	closedHandle := newWindow(wsPopup, 0)
+	closedTarget := target(closedHandle)
+	if !WindowStillBelongsToProcess(closedTarget) {
+		t.Error("the open window was not found in the current process")
+	}
+	if result, _, callErr := destroyWindow.Call(closedHandle); result == 0 {
+		t.Fatalf("destroy test window: %v", callErr)
+	}
+	if WindowStillBelongsToProcess(closedTarget) {
+		t.Error("the destroyed window was still found in the current process")
+	}
+}
 
 func TestForegroundProcessForPIDReadsCurrentProcess(t *testing.T) {
 	pid := uint32(os.Getpid())

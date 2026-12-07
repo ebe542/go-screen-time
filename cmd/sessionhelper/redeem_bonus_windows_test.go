@@ -11,10 +11,46 @@ import (
 	"testing"
 )
 
+func TestRunRedeemBonusWithDialogShowsResult(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "Writer bonus.gstbonus")
+	if err := os.WriteFile(path, []byte{0xc1, 0x00, 0xff}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name     string
+		path     string
+		accepted bool
+		want     string
+	}{
+		{"accepted", path, true, "Bonus redeemed."},
+		{"rejected", path, false, "bonus was not redeemed"},
+		{"missing file", filepath.Join(filepath.Dir(path), "missing.gstbonus"), false, "read bonus file"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls []string
+			client := &testBonusPipeClient{calls: &calls, accepted: tt.accepted}
+			shown := 0
+			err := runRedeemBonusWithDialog(context.Background(), []string{tt.path},
+				func(context.Context, string) (bonusPipeClient, error) { return client, nil },
+				func(message string, isError bool) error {
+					shown++
+					if !strings.Contains(message, tt.want) || isError == tt.accepted {
+						t.Errorf("dialog = %q, error style = %t, want %q and error style %t", message, isError, tt.want, !tt.accepted)
+					}
+					return nil
+				},
+			)
+			if shown != 1 || (err == nil) != tt.accepted {
+				t.Errorf("dialog shown %d times, error = %v, want one dialog and success = %t", shown, err, tt.accepted)
+			}
+		})
+	}
+}
+
 func TestRunRedeemBonusReadsFileAndVerifiesService(t *testing.T) {
 	const pipe = `\\.\pipe\go-screen-time-test`
 	message := []byte{0xc1, 0x00, 0xff, 0x0a, 0x80}
-	path := filepath.Join(t.TempDir(), "test.gstbonus")
+	path := filepath.Join(t.TempDir(), "Writer bonus.gstbonus")
 	if err := os.WriteFile(path, message, 0o600); err != nil {
 		t.Fatal(err)
 	}

@@ -23,15 +23,20 @@ func main() {
 }
 
 func run() error {
-	if len(os.Args) > 1 && os.Args[1] == "redeem-bonus" {
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-		defer stop()
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "redeem-bonus", "redeem-bonus-dialog":
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+			defer stop()
 
-		return runRedeemBonus(ctx, os.Args[2:], os.Stdout,
-			func(ctx context.Context, name string) (bonusPipeClient, error) {
+			dial := func(ctx context.Context, name string) (bonusPipeClient, error) {
 				return observationpipe.Dial(ctx, name)
-			},
-		)
+			}
+			if os.Args[1] == "redeem-bonus-dialog" {
+				return runRedeemBonusWithDialog(ctx, os.Args[2:], dial, showBonusDialog)
+			}
+			return runRedeemBonus(ctx, os.Args[2:], os.Stdout, dial)
+		}
 	}
 
 	dbPath := flag.String("record-db", "", "SQLite file for the foreground usage test")
@@ -70,6 +75,7 @@ func run() error {
 	}
 
 	output := json.NewEncoder(os.Stdout)
+	closeTracker := newBlockedCloseTracker(10 * time.Second)
 	err := sessionobserver.RunWindowsMonitorWithTarget(ctx, func(
 		observation tracking.Observation,
 		target sessionobserver.WindowTarget,
@@ -90,16 +96,17 @@ func run() error {
 			if err != nil {
 				return err
 			}
-			if err := closeBlockedWindow(
+			if err := closeTracker.closeBlockedWindow(
 				decision.Access,
 				target,
-				func() error {
-					return sender.VerifyGoScreenTimeService()
-				},
+				time.Now(),
+				sender.VerifyGoScreenTimeService,
 				func() (sessionobserver.WindowTarget, error) {
 					current, err := (sessionobserver.WindowsForegroundSource{}).ForegroundProcess()
 					return current.Target, err
 				},
+				sessionobserver.InspectWindowForClose,
+				sessionobserver.WindowStillBelongsToProcess,
 				sessionobserver.RequestWindowClose,
 			); err != nil {
 				log.Printf("request close for blocked window: %v", err)

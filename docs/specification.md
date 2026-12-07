@@ -678,6 +678,8 @@ go run ./cmd/screentime-parent issue-bonus @issueArgs
 if ($LASTEXITCODE -ne 0) { throw 'Bonus issuance failed.' }
 ```
 
+To issue files from a PC without Go installed, build the executable in Git Bash with `go build -o ./screentime-parent.exe ./cmd/screentime-parent` and copy it to the issuing PC. In PowerShell, set `$keys` to the issuer's private key directory and use the same arguments with `& .\screentime-parent.exe issue-bonus @issueArgs`. The issuing PC needs the public PC key and the private parent key. It can issue the file without a running GoScreenTime service.
+
 Transfer only the `.gstbonus` file to the child, for example as a messenger file attachment. Save it in the child's Downloads directory. With the interactive helper running, let the app exhaust its individual limit. In a separate normal PowerShell terminal in the child account, run:
 
 ```powershell
@@ -691,6 +693,64 @@ Expect `Bonus redeemed.` and exit code `0`. The app should reopen and run until 
 In a live smoke test, the service accepted the `.gstbonus` file and reported `Bonus redeemed.`. The app ran until the bonus time ran out. The same file was rejected both before and after a service restart, while the message was still valid and the service used the same SQLite database.
 
 To revert the test configuration, restore the saved profile and restart the service. Any bonus already credited remains in the SQLite database. Remove disposable private key files from the issuer and target PC when the test is finished.
+
+#### Test opening a bonus file from File Explorer
+
+Run the following in a normal PowerShell window under the test child account. The registration applies to the current account. Use the installed helper and the default observation pipe for this test.
+
+```powershell
+$helper = Join-Path $env:ProgramFiles 'GoScreenTime\sessionhelper.exe'
+$classes = 'HKCU:\Software\Classes'
+$extensionKey = Join-Path $classes '.gstbonus'
+$progId = 'GoScreenTime.BonusFile.SmokeTest'
+$progKey = Join-Path $classes $progId
+$commandKey = Join-Path $progKey 'shell\open\command'
+
+Get-Item -LiteralPath $helper -ErrorAction Stop | Out-Null
+if ((Test-Path -LiteralPath $extensionKey) -or (Test-Path -LiteralPath $progKey)) {
+    throw 'A bonus file association already exists for this account.'
+}
+New-Item -Path $commandKey -Force -ErrorAction Stop | Out-Null
+Set-Item -LiteralPath $progKey -Value 'GoScreenTime bonus file' -ErrorAction Stop
+Set-Item -LiteralPath $commandKey -Value ('"{0}" redeem-bonus-dialog "%1"' -f $helper) -ErrorAction Stop
+New-Item -Path $extensionKey -Value $progId -ErrorAction Stop | Out-Null
+
+if (-not ('GoScreenTimeSmoke.Shell' -as [type])) {
+    Add-Type -Namespace GoScreenTimeSmoke -Name Shell -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("shell32.dll")]
+public static extern void SHChangeNotify(int eventId, uint flags, System.IntPtr item1, System.IntPtr item2);
+'@
+}
+[GoScreenTimeSmoke.Shell]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
+```
+
+With `GoScreenTime` and the interactive monitor running, exhaust the app's individual limit. Download a fresh `.gstbonus` file for that app, save it with a name containing a space such as `Writer Bonus.gstbonus`, and double-click it in File Explorer. Confirm that the result dialog stays visible until dismissed. Verify success by reopening the app and checking that it can use the additional foreground time. Double-click the same file again and check that the dialog reports the rejection.
+
+In the follow-up smoke test, the app was blocked at its limit and could be reopened after the bonus file was redeemed. A second attempt with the same file was rejected. The developer also confirmed that the bonus result dialog appeared in a live test.
+
+After the test, run the following in the same child PowerShell window. This removes the test command and clears the extension's default value if it still points to the test registration.
+
+```powershell
+$extension = Get-Item -LiteralPath $extensionKey -ErrorAction SilentlyContinue
+if ($null -ne $extension -and $extension.GetValue('') -eq $progId) {
+    $extension.DeleteValue('', $false)
+    if ($extension.ValueCount -eq 0 -and $extension.SubKeyCount -eq 0) {
+        Remove-Item -LiteralPath $extensionKey -ErrorAction Stop
+    }
+}
+if (Test-Path -LiteralPath $progKey) {
+    Remove-Item -LiteralPath $progKey -Recurse -ErrorAction Stop
+}
+[GoScreenTimeSmoke.Shell]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
+```
+
+#### Closing an app with unsaved changes
+
+When a time limit is enforced, the session helper sends a normal window close request so the app can offer to save unsaved work. The helper keeps the original close target while it remains open and defers requests if another window in the same process is in the foreground. After an observed dialog closes and the original window is ready again, the helper waits ten seconds before retrying. Repeatedly canceling the app's close request can keep the current window open.
+
+In the Writer smoke test, the developer reported that the revised close behavior made the save dialog easier to use. Writer sometimes stayed open longer after reopening. New process launches after expiry require a time-aware launch policy. Opening a document in an existing process remains subject to foreground enforcement.
+
+A follow-up trace showed that the helper posted the first close request within 2 ms of receiving the blocked decision. After the save dialog returned focus to Writer, the next request came about 12.6 seconds later, consistent with the ten-second retry delay and five-second observation interval. When Writer reopened, its first window received a close request immediately. A subsequent Writer window received a separate request on a later observation.
 
 ## Acceptance criteria
 
