@@ -1,0 +1,193 @@
+package managedapps
+
+import (
+	"crypto/sha256"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+)
+
+type launchPolicyXML struct {
+	XMLName     xml.Name              `xml:"AppLockerPolicy"`
+	Version     string                `xml:"Version,attr"`
+	Collections []launchCollectionXML `xml:"RuleCollection"`
+}
+
+type launchCollectionXML struct {
+	Type           string                   `xml:"Type,attr"`
+	Mode           string                   `xml:"EnforcementMode,attr"`
+	Rules          []launchRuleXML          `xml:"FilePathRule,omitempty"`
+	PublisherRules []launchPublisherRuleXML `xml:"FilePublisherRule,omitempty"`
+}
+
+type launchRuleXML struct {
+	ID          string          `xml:"Id,attr"`
+	Name        string          `xml:"Name,attr"`
+	Description string          `xml:"Description,attr"`
+	SID         string          `xml:"UserOrGroupSid,attr"`
+	Action      string          `xml:"Action,attr"`
+	Conditions  []launchPathXML `xml:"Conditions>FilePathCondition"`
+	Exceptions  []launchPathXML `xml:"Exceptions>FilePathCondition,omitempty"`
+}
+
+type launchPathXML struct {
+	Path string `xml:"Path,attr"`
+}
+
+type launchPublisherRuleXML struct {
+	ID          string                      `xml:"Id,attr"`
+	Name        string                      `xml:"Name,attr"`
+	Description string                      `xml:"Description,attr"`
+	SID         string                      `xml:"UserOrGroupSid,attr"`
+	Action      string                      `xml:"Action,attr"`
+	Condition   launchPublisherConditionXML `xml:"Conditions>FilePublisherCondition"`
+}
+
+type launchPublisherConditionXML struct {
+	Publisher string                `xml:"PublisherName,attr"`
+	Product   string                `xml:"ProductName,attr"`
+	Binary    string                `xml:"BinaryName,attr"`
+	Version   launchVersionRangeXML `xml:"BinaryVersionRange"`
+}
+
+type launchVersionRangeXML struct {
+	Low  string `xml:"LowSection,attr"`
+	High string `xml:"HighSection,attr"`
+}
+
+// BuildLaunchPolicyXML builds an audit-only policy from configured apps.
+func BuildLaunchPolicyXML(registry *Registry, baseline []string) ([]byte, error) {
+	return buildLaunchPolicyXML(registry, baseline, nil)
+}
+
+// BuildAvailableLaunchPolicyXML includes only apps currently allowed to run.
+func BuildAvailableLaunchPolicyXML(
+	registry *Registry,
+	baseline []string,
+	store AccessStore,
+	at time.Time,
+	breakStartedAt func(string) time.Time,
+) ([]byte, error) {
+	return buildLaunchPolicyXML(registry, baseline, func(sid string, app App) (bool, error) {
+		decision, err := registry.EvaluateAccess(
+			store, sid, app.ExecutablePaths[0], at, breakStartedAt(sid),
+		)
+		return decision == AccessAllowed, err
+	})
+}
+
+func buildLaunchPolicyXML(
+	registry *Registry,
+	baseline []string,
+	allowApp func(sid string, app App) (bool, error),
+) ([]byte, error) {
+	if registry == nil || len(registry.profiles) == 0 {
+		return nil, errors.New("launch policy requires at least one child profile")
+	}
+	if len(baseline) == 0 {
+		return nil, errors.New("launch policy requires a Windows baseline")
+	}
+
+	rules := []launchRuleXML{
+		{
+			ID:          launchRuleID("allow-executables"),
+			Name:        "Allow all executables",
+			Description: "General executable access",
+			SID:         "S-1-1-0",
+			Action:      "Allow",
+			Conditions:  []launchPathXML{{Path: "*"}},
+		},
+	}
+
+	for _, sid := range slices.Sorted(maps.Keys(registry.profiles)) {
+		paths := slices.Clone(baseline)
+		for _, app := range registry.profiles[sid].Apps {
+			if len(app.ExecutablePaths) == 0 {
+				continue
+			}
+			if allowApp != nil {
+				allowed, err := allowApp(sid, app)
+				if err != nil {
+					return nil, fmt.Errorf("evaluate launch access for child %q, app %q: %w", sid, app.ID, err)
+				}
+				if !allowed {
+					continue
+				}
+			}
+			paths = append(paths, app.ExecutablePaths...)
+		}
+
+		exceptions, err := launchExceptions(paths)
+		if err != nil {
+			return nil, fmt.Errorf("build launch rule for %q: %w", sid, err)
+		}
+		rules = append(rules, launchRuleXML{
+			ID:          launchRuleID("restrict-child/" + sid),
+			Name:        "Restrict managed child",
+			Description: "Allow the Windows baseline and approved apps",
+			SID:         sid,
+			Action:      "Deny",
+			Conditions:  []launchPathXML{{Path: "*"}},
+			Exceptions:  exceptions,
+		})
+	}
+
+	document := launchPolicyXML{
+		Version: "1",
+		Collections: []launchCollectionXML{
+			{
+				Type:  "Exe",
+				Mode:  "AuditOnly",
+				Rules: rules,
+			},
+			{
+				Type: "Appx",
+				Mode: "AuditOnly",
+				PublisherRules: []launchPublisherRuleXML{
+					{
+						ID:          launchRuleID("allow-signed-packaged-apps"),
+						Name:        "Allow signed packaged apps",
+						Description: "Keep packaged apps available",
+						SID:         "S-1-1-0",
+						Action:      "Allow",
+						Condition: launchPublisherConditionXML{
+							Publisher: "*",
+							Product:   "*",
+							Binary:    "*",
+							Version:   launchVersionRangeXML{Low: "0.0.0.0", High: "*"},
+						},
+					},
+				},
+			},
+		},
+	}
+	return xml.MarshalIndent(document, "", "  ")
+}
+
+func launchExceptions(paths []string) ([]launchPathXML, error) {
+	exceptions := make([]launchPathXML, 0, len(paths))
+	seen := make(map[string]bool, len(paths))
+	for _, path := range paths {
+		path = strings.ReplaceAll(strings.TrimSpace(path), "/", `\`)
+		if path == "" || strings.ContainsAny(path, "*?") {
+			return nil, fmt.Errorf("invalid launch exception path %q", path)
+		}
+		key := strings.ToLower(path)
+		if !seen[key] {
+			exceptions = append(exceptions, launchPathXML{Path: path})
+			seen[key] = true
+		}
+	}
+	return exceptions, nil
+}
+
+func launchRuleID(scope string) string {
+	sum := sha256.Sum256([]byte("go-screen-time/app-locker/" + scope))
+	sum[6] = (sum[6] & 0x0f) | 0x80
+	sum[8] = (sum[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", sum[:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
+}

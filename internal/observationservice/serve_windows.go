@@ -2,6 +2,7 @@
 package observationservice
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -58,6 +59,20 @@ func ServeWithBonusRedemption(
 	report func(Report),
 	redeem func(observationpipe.PeerIdentity, []byte, time.Time) error,
 ) error {
+	return serveWithLaunchPolicy(ctx, listener, intake, activeSession, now, report, redeem, nil, nil)
+}
+
+func serveWithLaunchPolicy(
+	ctx context.Context,
+	listener *observationpipe.Listener,
+	intake *control.ObservationIntake,
+	activeSession func() (string, error),
+	now func() time.Time,
+	report func(Report),
+	redeem func(observationpipe.PeerIdentity, []byte, time.Time) error,
+	updater *launchPolicyUpdater,
+	ticks <-chan time.Time,
+) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup
 	defer func() {
@@ -84,6 +99,36 @@ func ServeWithBonusRedemption(
 			})
 		}
 	})
+
+	var pendingPolicy chan []byte
+	var importErrors chan error
+	if updater == nil {
+		ticks = nil
+	} else {
+		// Finish the initial update before giving the worker ownership of imports.
+		if err := updater.Update(runCtx, now()); err != nil && report != nil {
+			report(Report{Err: err})
+		}
+
+		pendingPolicy = make(chan []byte, 1)
+		importErrors = make(chan error)
+		workers.Go(func() {
+			for {
+				select {
+				case <-runCtx.Done():
+					return
+				case data := <-pendingPolicy:
+					if err := updater.applyPolicy(runCtx, data); err != nil {
+						select {
+						case importErrors <- err:
+						case <-runCtx.Done():
+							return
+						}
+					}
+				}
+			}
+		})
+	}
 
 	registered := make(map[uint64]bool)
 	for {
@@ -155,6 +200,29 @@ func ServeWithBonusRedemption(
 					Decision:     decision.Access,
 				})
 			}
+		case err := <-importErrors:
+			if report != nil {
+				report(Report{Err: err})
+			}
+		case _, ok := <-ticks:
+			if !ok {
+				ticks = nil
+				continue
+			}
+			data, err := updater.buildPolicy(now())
+			if err != nil {
+				if report != nil {
+					report(Report{Err: err})
+				}
+				continue
+			}
+
+			// Keep only the newest policy waiting behind an in-flight import.
+			select {
+			case <-pendingPolicy:
+			default:
+			}
+			pendingPolicy <- bytes.Clone(data)
 		}
 	}
 }

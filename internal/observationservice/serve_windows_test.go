@@ -21,6 +21,212 @@ import (
 	"github.com/ebe542/go-screen-time/internal/tracking"
 )
 
+func TestServeAnswersObservationsDuringLaunchPolicyImport(t *testing.T) {
+	sid, sessionID := testWindowsIdentity(t)
+	const executable = `C:\Games\Example\game.exe`
+	start := time.Date(2026, time.November, 27, 15, 0, 0, 0, time.UTC)
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "usage.db"), time.UTC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	controller, err := control.NewController(testServiceRegistry(t, sid, executable), store, 15*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := fmt.Sprintf(`\\.\pipe\go-screen-time-slow-import-%d-%d`, os.Getpid(), time.Now().UnixNano())
+	listener, err := observationpipe.Listen(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ticks := make(chan time.Time)
+	initialImport := make(chan struct{})
+	slowImport := make(chan struct{})
+	var clock atomic.Int64
+	clock.Store(start.UnixNano())
+	updater := newLaunchPolicyUpdater(
+		func(at time.Time) ([]byte, error) {
+			if at.Equal(start) {
+				return []byte("initial"), nil
+			}
+			return []byte("changed"), nil
+		},
+		func(ctx context.Context, data []byte) error {
+			if string(data) == "initial" {
+				close(initialImport)
+				return nil
+			}
+			close(slowImport)
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	)
+	done := make(chan error, 1)
+	go func() {
+		done <- serveWithLaunchPolicy(ctx, listener, control.NewObservationIntake(controller),
+			func() (string, error) { return sessionID, nil },
+			func() time.Time { return time.Unix(0, clock.Load()).UTC() },
+			nil, nil, updater, ticks)
+	}()
+	defer func() {
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("service stopped with %v, want context cancellation", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("service did not stop after cancellation")
+		}
+	}()
+	select {
+	case <-initialImport:
+	case <-ctx.Done():
+		t.Fatal("initial launch policy import did not start")
+	}
+	sender, err := observationpipe.Dial(ctx, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sender.Close()
+	observe := func() {
+		t.Helper()
+		exchangeCtx, stop := context.WithTimeout(ctx, 2*time.Second)
+		defer stop()
+		observation := tracking.Observation{
+			SessionID: sessionID, SID: sid, ExecutablePath: executable, State: tracking.ObservationForeground,
+		}
+		if err := sender.Send(exchangeCtx, observation); err != nil {
+			t.Fatalf("send foreground observation: %v", err)
+		}
+		decision, err := sender.ReadDecision(exchangeCtx)
+		if err != nil || decision.Access != managedapps.AccessAllowed {
+			t.Fatalf("foreground reply = %+v, error = %v, want allowed", decision, err)
+		}
+	}
+	observe()
+	at := start.Add(time.Second)
+	clock.Store(at.UnixNano())
+	select {
+	case ticks <- at:
+	case <-ctx.Done():
+		t.Fatal("service did not receive a policy tick")
+	}
+	select {
+	case <-slowImport:
+	case <-ctx.Done():
+		t.Fatal("slow launch policy import did not start")
+	}
+	observe()
+}
+
+func TestServeUpdatesLaunchPolicyWithoutForegroundObservations(t *testing.T) {
+	start := time.Date(2026, time.December, 8, 15, 0, 0, 0, time.UTC)
+	name := fmt.Sprintf(`\\.\pipe\go-screen-time-launch-test-%d-%d`, os.Getpid(), time.Now().UnixNano())
+	listener, err := observationpipe.Listen(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	ticks := make(chan time.Time)
+	built := make(chan time.Time, 4)
+	applied := make(chan string, 4)
+	reports := make(chan Report, 4)
+	var clock atomic.Int64
+	clock.Store(start.UnixNano())
+	importFailure := errors.New("test policy import failed")
+	attempts := 0
+	updater := newLaunchPolicyUpdater(
+		func(at time.Time) ([]byte, error) {
+			built <- at
+			if at.Before(start.Add(2 * time.Second)) {
+				return []byte("allowed"), nil
+			}
+			return []byte("blocked"), nil
+		},
+		func(_ context.Context, data []byte) error {
+			attempts++
+			applied <- string(data)
+			if attempts == 2 {
+				return importFailure
+			}
+			return nil
+		},
+	)
+	done := make(chan error, 1)
+	go func() {
+		done <- serveWithLaunchPolicy(ctx, listener, control.NewObservationIntake(nil),
+			func() (string, error) { return "", nil },
+			func() time.Time { return time.Unix(0, clock.Load()).UTC() },
+			func(report Report) { reports <- report }, nil, updater, ticks)
+	}()
+
+	assertBuild := func(at time.Time) {
+		t.Helper()
+		select {
+		case got := <-built:
+			if !got.Equal(at) {
+				t.Errorf("built for %v, want %v", got, at)
+			}
+		case <-ctx.Done():
+			t.Fatalf("wait for policy build: %v", ctx.Err())
+		}
+	}
+	assertApply := func(want string) {
+		t.Helper()
+		select {
+		case got := <-applied:
+			if got != want {
+				t.Errorf("applied %q, want %q", got, want)
+			}
+		case <-ctx.Done():
+			t.Fatalf("wait for policy import: %v", ctx.Err())
+		}
+	}
+	tick := func(after time.Duration) {
+		t.Helper()
+		at := start.Add(after)
+		clock.Store(at.UnixNano())
+		select {
+		case ticks <- at.Add(-time.Hour): // Use the service clock, even for an old tick.
+		case <-ctx.Done():
+			t.Fatalf("send policy tick: %v", ctx.Err())
+		}
+		assertBuild(at)
+	}
+
+	assertBuild(start)
+	assertApply("allowed")
+	tick(time.Second)
+	tick(2 * time.Second)
+	assertApply("blocked")
+	select {
+	case report := <-reports:
+		if !errors.Is(report.Err, importFailure) {
+			t.Errorf("policy update report = %+v, want import failure", report)
+		}
+	case <-ctx.Done():
+		t.Fatalf("wait for import failure report: %v", ctx.Err())
+	}
+	tick(3 * time.Second)
+	assertApply("blocked")
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("service stopped with %v, want context cancellation", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("service did not stop after cancellation")
+	}
+}
+
 func TestServeBooksWithServiceTimeAndLeavesReconnectGap(t *testing.T) {
 	sid, sessionID := testWindowsIdentity(t)
 	const executable = `C:\Games\Example\game.exe`

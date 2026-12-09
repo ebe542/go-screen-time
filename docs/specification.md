@@ -70,8 +70,6 @@ go run ./cmd/sessionhelper
 3. Press **Win+L** to lock the session and then unlock it. Expect an `inactive` observation with an empty executable path at lock and a fresh foreground observation after unlock.
 4. Press **Ctrl+C**. The helper should return control to the terminal.
 
-The developer confirmed that the helper reports real foreground changes under Windows.
-
 ### Foreground usage and SQLite smoke test
 
 Use the full executable paths from the observation output. Start the helper in recording mode with a fresh database path.
@@ -89,8 +87,6 @@ go run ./cmd/sessionhelper \
 The first run creates the database and applies the embedded migrations. Watch the `media_usage` field. It increases while the time-limited app is in the foreground. Switching to the unrestricted app books the final time-limited interval, then the total stays steady. Locking the session closes the current interval at the observed boundary. The time spent locked is excluded from the total.
 
 Stop the helper with **Ctrl+C** and rerun the same `go run` command on the same local policy day, using the same database path. The first observation shows the persisted total. Time between the two runs remains unbooked.
-
-The developer confirmed the Windows recording test, including the app switch, session lock and restart with the same SQLite database. Recording mode provides a diagnostic path.
 
 ### Console service configuration
 
@@ -171,8 +167,6 @@ go run ./cmd/sessionhelper -pipe '\\.\pipe\go-screen-time-observations'
 2. Switch to the school app and then to the third app. Expect `allowed` for the school app and `not_allowlisted` for the third app.
 3. Stop and restart the helper. The service should report the old connection closing and assign a new connection ID.
 4. Stop and restart both programs on the same local day with the same SQLite database. The media app should still be blocked on the first observation.
-
-The developer confirmed this two-terminal test on Windows. The console service logs access decisions.
 
 ### Install and run the Windows service
 
@@ -305,8 +299,6 @@ Use the registered `GoScreenTime` service and run the current helper under the t
 3. Keep the app in the foreground until the limit is reached. Expect the app to close normally or show its usual save prompt in response to `WM_CLOSE`.
 4. Launch the same app again and bring it to the foreground. Expect another close request while the limit remains exhausted. The helper enforces the limit on the observed foreground window. Launch-time prevention remains planned.
 
-The developer confirmed visible warnings, normal closure, and continued enforcement after reopening a desktop test application on Windows. Toast visibility and closure in full-screen games remain to be verified.
-
 #### Register the toast shortcut
 
 Run the following in a normal **Windows PowerShell 5.1** (`powershell.exe`) under the child or test account. The script creates or updates the Start menu shortcut for the installed helper and assigns its AppUserModelID. [Microsoft's shortcut setup instructions](https://learn.microsoft.com/en-us/windows/win32/shell/enable-desktop-toast-with-appusermodelid)
@@ -403,13 +395,11 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('GoScreenTime.SessionHelper').Show($toast)
 ```
 
-### AppLocker launch-control investigation
+### Planned executable launch control
 
-On 2026-11-30, an AppLocker audit under a local standard account confirmed that allowlisted executables produced event `8002` and an unlisted test executable produced `8003`. LibreOffice Writer started both `soffice.exe` and `soffice.bin`. The session helper produced `8002` from its protected installation path under `Program Files`. The earlier shared path granted modify access to authenticated users and was removed from the test allowlist.
+The release requires launch-time enforcement for managed child accounts. The policy must preserve an administrator-controlled Windows baseline for sign-in, the desktop, and sign-out, and allow the installed session helper. Parents manage permitted apps per child. The service uses the child SID to scope launch rules and keeps parent app edits separate from the Windows baseline.
 
-The enforcement trial produced event `8004` for Windows desktop processes `dwm.exe` and `fontdrvhost.exe`. The developer reported a black screen during sign-out. The trial ended after restoring the original policy, verifying zero local and effective AppLocker rules, and returning the Application Identity service to `Stopped` with manual startup. Session transitions after rollback remain unverified.
-
-Launch-time enforcement remains experimental. Any further enforcement trial should use a disposable Windows VM with a snapshot and validate sign-in, sign-out, session switching, and required Windows process identities before evaluating the application allowlist.
+Validate that approved apps can launch, unlisted executables are blocked for managed children, and unmanaged accounts retain access. Windows launch enforcement is not available in the current implementation.
 
 ## Parent menu and usage history
 
@@ -528,24 +518,6 @@ go run ./cmd/screentime-parent -child '<child Windows SID>' -grant-bonus -app wr
 For a live test of an app grant, let a disposable app reach its individual limit during an allowed window, with shared time still available and no active break. Give that app one bonus minute and reopen it. The app should remain usable until the additional foreground time runs out.
 
 The client verifies the running service before prompting for the password. The default parent pipe is `\\.\pipe\go-screen-time-observations-parent`. If the service uses a custom observation pipe, add `-pipe` to the client command and use the service's pipe name with `-parent` appended.
-
-On 2026-12-02, the developer confirmed that the registered service returned `Total: 0s` with a fresh database. After running the session helper under the child account and using LibreOffice Writer, the same parent query reported `1m6.3989596s` in total and under `writer-smoke`.
-
-The developer also confirmed the weekly report against the registered service. The report covered December 2 through 8, 2026, and showed recorded `writer-smoke` usage on December 2 and 3. The other five dates showed `Total: 0s`.
-
-On 2026-12-04, the developer changed the `writer-smoke` app limit from 10 to 15 minutes using the parent CLI. A fresh rules query after restarting the registered service still showed 15 minutes and the same updated revision.
-
-The developer then reset the override through the parent CLI. The registered service returned the 10-minute base limit and reported the same restored revision after a restart.
-
-On 2026-12-05, the developer added an unrestricted school app and a time-limited app through the parent CLI. The registered service returned both rules with their configured settings and retained both rules and the revision after a restart.
-
-On 2026-12-06, the developer deleted a stored app using the parent CLI. The remaining rules and settings persisted after restarting the registered service.
-
-The developer also confirmed that changes made to a stored app with `-edit-app-rule` took effect and remained visible after restarting the registered service.
-
-In a local app bonus smoke test, the app reached its original limit, became usable again after the parent granted bonus time, and was closed after the additional time ran out. The session helper logged an advance warning, but the developer did not see a toast banner during this run. Notification delivery remains unverified for this scenario.
-
-The Start menu app ID was missing under the child account. Repeating the shortcut setup made `GoScreenTime.SessionHelper` visible again in `Get-StartApps`. A visible toast after this repair remained to be verified.
 
 ### Offline bonus file smoke test
 
@@ -690,8 +662,6 @@ $bonusFile = Join-Path $env:USERPROFILE 'Downloads\writer-smoke.gstbonus'
 
 Expect `Bonus redeemed.` and exit code `0`. The app should reopen and run until the additional minute of foreground use runs out. Run the same command again before the message expires. Expect `bonus was not redeemed` and a nonzero exit code. Restart the service, relaunch the interactive helper and repeat the same command before expiry to verify that SQLite retains the rejection across restart. Keep the same database throughout the test. For a custom service pipe, pass `-pipe '<pipe name>'` before `$bonusFile`.
 
-In a live smoke test, the service accepted the `.gstbonus` file and reported `Bonus redeemed.`. The app ran until the bonus time ran out. The same file was rejected both before and after a service restart, while the message was still valid and the service used the same SQLite database.
-
 To revert the test configuration, restore the saved profile and restart the service. Any bonus already credited remains in the SQLite database. Remove disposable private key files from the issuer and target PC when the test is finished.
 
 #### Test opening a bonus file from File Explorer
@@ -726,8 +696,6 @@ public static extern void SHChangeNotify(int eventId, uint flags, System.IntPtr 
 
 With `GoScreenTime` and the interactive monitor running, exhaust the app's individual limit. Download a fresh `.gstbonus` file for that app, save it with a name containing a space such as `Writer Bonus.gstbonus`, and double-click it in File Explorer. Confirm that the result dialog stays visible until dismissed. Verify success by reopening the app and checking that it can use the additional foreground time. Double-click the same file again and check that the dialog reports the rejection.
 
-In the follow-up smoke test, the app was blocked at its limit and could be reopened after the bonus file was redeemed. A second attempt with the same file was rejected. The developer also confirmed that the bonus result dialog appeared in a live test.
-
 After the test, run the following in the same child PowerShell window. This removes the test command and clears the extension's default value if it still points to the test registration.
 
 ```powershell
@@ -748,9 +716,7 @@ if (Test-Path -LiteralPath $progKey) {
 
 When a time limit is enforced, the session helper sends a normal window close request so the app can offer to save unsaved work. The helper keeps the original close target while it remains open and defers requests if another window in the same process is in the foreground. After an observed dialog closes and the original window is ready again, the helper waits ten seconds before retrying. Repeatedly canceling the app's close request can keep the current window open.
 
-In the Writer smoke test, the developer reported that the revised close behavior made the save dialog easier to use. Writer sometimes stayed open longer after reopening. New process launches after expiry require a time-aware launch policy. Opening a document in an existing process remains subject to foreground enforcement.
-
-A follow-up trace showed that the helper posted the first close request within 2 ms of receiving the blocked decision. After the save dialog returned focus to Writer, the next request came about 12.6 seconds later, consistent with the ten-second retry delay and five-second observation interval. When Writer reopened, its first window received a close request immediately. A subsequent Writer window received a separate request on a later observation.
+New process launches after expiry require a time-aware launch policy. Opening a document in an existing process remains subject to foreground enforcement.
 
 ## Acceptance criteria
 

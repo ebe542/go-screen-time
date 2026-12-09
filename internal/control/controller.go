@@ -122,3 +122,16 @@ func (c *Controller) ProcessWithWarning(observation tracking.Observation) (Decis
 	}
 	return result, nil
 }
+
+// BuildLaunchPolicyXML builds the current launch policy without booking usage.
+func (c *Controller) BuildLaunchPolicyXML(baseline []string, at time.Time) ([]byte, error) {
+	return managedapps.BuildAvailableLaunchPolicyXML(
+		c.activeRules.Registry(),
+		baseline,
+		c.store,
+		at,
+		func(childID string) time.Time {
+			return c.tracker.BreakState(childID).StartedAt
+		},
+	)
+}

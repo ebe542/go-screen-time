@@ -1,7 +1,9 @@
 package observationservice
 
 import (
+	"bytes"
 	"context"
+	"encoding/xml"
 	"fmt"
 	"os"
 	"strconv"
@@ -17,6 +19,12 @@ import (
 )
 
 const maximumObservationGap = 15 * time.Second
+
+type launchControlOptions struct {
+	baseline []string
+	backend  launchPolicyBackend
+	interval time.Duration
+}
 
 // RunWithReadiness starts the configured pipes and reports when they are open.
 func RunWithReadiness(
@@ -36,6 +44,17 @@ func RunWithParentPipe(
 	location *time.Location,
 	report func(Report),
 	ready func(),
+) error {
+	return runWithParentPipe(ctx, configPath, dbPath, pipeName, parentPipeName, location, report, ready, nil)
+}
+
+func runWithParentPipe(
+	ctx context.Context,
+	configPath, dbPath, pipeName, parentPipeName string,
+	location *time.Location,
+	report func(Report),
+	ready func(),
+	launch *launchControlOptions,
 ) error {
 	config, err := os.Open(configPath)
 	if err != nil {
@@ -112,12 +131,59 @@ func RunWithParentPipe(
 		}
 		defer parentListener.Close()
 	}
+
+	var updater *launchPolicyUpdater
+	var ticks <-chan time.Time
+	if launch != nil {
+		if launch.backend == nil || launch.interval <= 0 {
+			return fmt.Errorf("launch control requires a backend and a positive update interval")
+		}
+
+		previous, err := launch.backend.ReadLocal(ctx)
+		if err != nil {
+			return fmt.Errorf("read initial launch policy: %w", err)
+		}
+		if err := requireEmptyLaunchPolicy(previous); err != nil {
+			return err
+		}
+
+		updater = newLaunchPolicyUpdater(
+			func(at time.Time) ([]byte, error) {
+				data, err := controller.BuildLaunchPolicyXML(launch.baseline, at)
+				if err != nil {
+					return nil, err
+				}
+
+				// The generator emits exactly one EXE collection in AuditOnly.
+				audit := []byte(`Type="Exe" EnforcementMode="AuditOnly"`)
+				if bytes.Count(data, audit) != 1 {
+					return nil, fmt.Errorf("expected exactly one audit-only EXE collection")
+				}
+				return bytes.Replace(data, audit, []byte(`Type="Exe" EnforcementMode="Enabled"`), 1), nil
+			},
+			func(ctx context.Context, data []byte) error {
+				if err := installLaunchPolicy(ctx, launch.backend, previous, data); err != nil {
+					return err
+				}
+				previous = data
+				return nil
+			},
+		)
+		if err := updater.Update(ctx, time.Now()); err != nil {
+			return fmt.Errorf("initialize launch control: %w", err)
+		}
+
+		ticker := time.NewTicker(launch.interval)
+		defer ticker.Stop()
+		ticks = ticker.C
+	}
+
 	if ready != nil {
 		ready()
 	}
 	intake := control.NewObservationIntake(controller)
 	if parentListener == nil {
-		return ServeWithBonusRedemption(ctx, listener, intake, activeConsoleSession, time.Now, report, redeem)
+		return serveWithLaunchPolicy(ctx, listener, intake, activeConsoleSession, time.Now, report, redeem, updater, ticks)
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
@@ -125,7 +191,7 @@ func RunWithParentPipe(
 
 	done := make(chan error, 2)
 	go func() {
-		done <- ServeWithBonusRedemption(runCtx, listener, intake, activeConsoleSession, time.Now, report, redeem)
+		done <- serveWithLaunchPolicy(runCtx, listener, intake, activeConsoleSession, time.Now, report, redeem, updater, ticks)
 	}()
 	reports := control.NewParentUsageReports(location, store.DailyUsage, store.WeeklyUsage).
 		WithChildProfiles(func(sid string) (managedapps.ChildProfile, bool) {
@@ -212,4 +278,19 @@ func serveParentPipe(
 			_ = receiver.ServeParentWithReports(sessionCtx, login, reports, time.Now)
 		})
 	}
+}
+func requireEmptyLaunchPolicy(data []byte) error {
+	var document launchPolicyElement
+	if err := xml.Unmarshal(data, &document); err != nil {
+		return fmt.Errorf("read initial AppLocker XML: %w", err)
+	}
+	if document.XMLName != (xml.Name{Local: "AppLockerPolicy"}) {
+		return fmt.Errorf("expected an AppLockerPolicy document")
+	}
+	for _, collection := range document.Children {
+		if collection.XMLName.Local != "RuleCollection" || len(collection.Children) != 0 {
+			return fmt.Errorf("launch control requires an empty initial AppLocker policy")
+		}
+	}
+	return nil
 }

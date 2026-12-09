@@ -22,6 +22,7 @@ func main() {
 	configPath := flag.String("config", "", "path to the child profile JSON file")
 	dbPath := flag.String("db", "", "path to the SQLite usage database")
 	pipeName := flag.String("pipe", `\\.\pipe\go-screen-time-observations`, "local observation pipe")
+	launchBaseline := flag.String("launch-baseline", "", "Windows baseline JSON for the Hyper-V launch control test")
 	flag.Parse()
 
 	if *configPath == "" || *dbPath == "" {
@@ -33,6 +34,9 @@ func main() {
 		log.Fatalf("detect Windows service mode: %v", err)
 	}
 	if isService {
+		if *launchBaseline != "" {
+			log.Fatal("-launch-baseline is available only in the Hyper-V console test")
+		}
 		handler := serviceHandler{
 			run: func(ctx context.Context, ready func()) error {
 				if !filepath.IsAbs(*configPath) || !filepath.IsAbs(*dbPath) {
@@ -52,7 +56,14 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	err = observationservice.RunConsole(ctx, *configPath, *dbPath, *pipeName, time.Local, logReport)
+	if *launchBaseline == "" {
+		err = observationservice.RunConsole(ctx, *configPath, *dbPath, *pipeName, time.Local, logReport)
+	} else {
+		err = observationservice.RunConsoleWithLaunchControl(
+			ctx, *configPath, *dbPath, *pipeName, *launchBaseline, time.Local, logReport,
+		)
+	}
+
 	if err != nil && !errors.Is(err, context.Canceled) {
 		log.Fatal(err)
 	}
