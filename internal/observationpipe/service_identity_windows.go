@@ -12,20 +12,24 @@ func (s *Sender) VerifyGoScreenTimeService() error {
 	return verifyServiceServer(s.ServerPID, queryServiceStatus)
 }
 
-func queryServiceStatus() (pid uint32, running bool, err error) {
+func queryServiceStatus() (uint32, bool, error) {
+	return queryNamedServiceStatus("GoScreenTime")
+}
+
+func queryNamedServiceStatus(serviceName string) (pid uint32, running bool, err error) {
 	manager, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
 	if err != nil {
 		return 0, false, fmt.Errorf("open service control manager: %w", err)
 	}
 	defer windows.CloseServiceHandle(manager)
 
-	name, err := windows.UTF16PtrFromString("GoScreenTime")
+	name, err := windows.UTF16PtrFromString(serviceName)
 	if err != nil {
 		return 0, false, err
 	}
 	service, err := windows.OpenService(manager, name, windows.SERVICE_QUERY_STATUS)
 	if err != nil {
-		return 0, false, fmt.Errorf("open GoScreenTime service: %w", err)
+		return 0, false, fmt.Errorf("open %s service: %w", serviceName, err)
 	}
 	defer windows.CloseServiceHandle(service)
 

@@ -8,15 +8,38 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/ebe542/go-screen-time/internal/managedapps"
 )
 
 const launchPolicyMaxVersion = "65535.65535.65535.65535"
+
+var errLaunchPolicyRestoreFailed = errors.New("restore previous launch policy")
 
 type launchPolicyBackend interface {
 	ReadLocal(context.Context) ([]byte, error)
 	ReadEffective(context.Context) ([]byte, error)
 	WriteLocal(context.Context, []byte) error
 	Refresh(context.Context) error
+}
+
+func applyLaunchPolicyGrants(
+	ctx context.Context,
+	backend launchPolicyBackend,
+	previous []byte,
+	registry *managedapps.Registry,
+	baseline []string,
+	grants map[string][]string,
+) ([]byte, error) {
+	candidate, err := managedapps.BuildGrantedLaunchPolicyXML(registry, baseline, grants)
+	if err != nil {
+		return nil, fmt.Errorf("build launch policy from grants: %w", err)
+	}
+
+	if err := installLaunchPolicy(ctx, backend, previous, candidate); err != nil {
+		return nil, fmt.Errorf("apply launch policy grants: %w", err)
+	}
+	return candidate, nil
 }
 
 func installLaunchPolicy(
@@ -49,7 +72,7 @@ func installLaunchPolicy(
 		defer cancel()
 
 		if restoreErr := writeAndCheckLaunchPolicy(restoreCtx, backend, local, previousKey); restoreErr != nil {
-			return errors.Join(err, fmt.Errorf("restore previous launch policy: %w", restoreErr))
+			return errors.Join(err, fmt.Errorf("%w: %w", errLaunchPolicyRestoreFailed, restoreErr))
 		}
 		return err
 	}

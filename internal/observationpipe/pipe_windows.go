@@ -352,3 +352,19 @@ func withPipeDeadline(
 	}
 	return err
 }
+func launchPolicyPipeSecurity(serviceSID string) (string, error) {
+	sid, err := windows.StringToSid(serviceSID)
+	if err != nil || sid.String() != serviceSID {
+		return "", errors.New("launch policy pipe requires a canonical service SID")
+	}
+
+	const servicePrefix = "S-1-5-80-"
+	parts, ok := strings.CutPrefix(serviceSID, servicePrefix)
+	if !ok || len(strings.Split(parts, "-")) != 5 {
+		return "", errors.New("launch policy pipe requires the SID of an individual service")
+	}
+
+	return "D:P(D;;GA;;;NU)(A;;GA;;;SY)" +
+		"(A;;GR;;;" + serviceSID + ")" +
+		"(A;;0x2;;;" + serviceSID + ")", nil
+}

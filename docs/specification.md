@@ -395,11 +395,84 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('GoScreenTime.SessionHelper').Show($toast)
 ```
 
-### Planned executable launch control
+### Executable launch control
 
 The release requires launch-time enforcement for managed child accounts. The policy must preserve an administrator-controlled Windows baseline for sign-in, the desktop, and sign-out, and allow the installed session helper. Parents manage permitted apps per child. The service uses the child SID to scope launch rules and keeps parent app edits separate from the Windows baseline.
 
-Validate that approved apps can launch, unlisted executables are blocked for managed children, and unmanaged accounts retain access. Windows launch enforcement is not available in the current implementation.
+The registered `GoScreenTimePolicy` broker currently imports executable and packaged-app rule collections in `AuditOnly` mode. It runs as `LocalSystem`. Its local pipe restricts connections to the enrolled `GoScreenTime` service SID and checks that SID in the client's Windows token. The client verifies the broker's registered service process before sending grants.
+
+The broker receives a complete list of approved app IDs for every managed child SID and resolves them against its own administrator-controlled configuration. An empty app list retains the Windows baseline for that child. A missing child, unknown child, or unknown app ID rejects the entire request before any Windows policy change.
+
+The broker checks the local and effective AppLocker policies against its journal before opening the pipe. A first start without a journal requires empty local and effective policies. An import records the candidate as pending before modifying Windows. The broker acknowledges the request after verifying the effective policy and saving the confirmed state. On import failure it attempts to restore and verify the previous policy. A failed restoration or a failed journal confirmation after import blocks further imports in that process.
+
+Time-driven grants from the regular monitoring service and launch-time enforcement through the registered broker remain release work. Validate that approved apps can launch, unlisted executables are blocked for managed children, and unmanaged accounts retain access before enabling enforcement.
+
+### Broker audit smoke test
+
+Use an isolated Windows 11 VM with a standard local account named `child`, a Hyper-V checkpoint, and empty local and effective AppLocker policies. Run the setup in an elevated PowerShell session inside the VM or through an elevated PowerShell Direct session. Use fresh test service registrations and administrator-controlled file locations. The minimal baseline below is for audit testing only.
+
+Build the executable from the repository root and copy it to `C:\Program Files\GoScreenTime-audit-import-smoke.exe` in the VM.
+
+```powershell
+go build -buildvcs=false -o "$env:TEMP\GoScreenTime-audit-import-smoke.exe" ./cmd/screentimed
+```
+
+In the VM, create the audit configuration and register the two manual-start test services. Keep the executable, configuration, and journal in a directory that the child cannot modify. Start the Application Identity service for the audit test.
+
+```powershell
+$exe = 'C:\Program Files\GoScreenTime-audit-import-smoke.exe'
+$config = 'C:\Program Files\GoScreenTime-broker-smoke.json'
+$journal = Join-Path 'C:\Program Files' ('GoScreenTime-audit-journal-{0}.json' -f [guid]::NewGuid())
+$childSid = (Get-LocalUser -Name 'child' -ErrorAction Stop).SID.Value
+
+@{
+    baseline = @('%WINDIR%\explorer.exe')
+    children = @(@{
+        sid = $childSid
+        apps = @(@{
+            id = 'winver'
+            executable_paths = @(Join-Path $env:WINDIR 'System32\winver.exe')
+        })
+    })
+} | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $config -Encoding ASCII -ErrorAction Stop
+
+$brokerArgs = '"{0}" -launch-broker-config "{1}" -launch-broker-journal "{2}"' -f $exe, $config, $journal
+$clientArgs = '"{0}" -launch-probe-service client -launch-probe-grant-child {1}' -f $exe, $childSid
+New-Service -Name 'GoScreenTimePolicy' -BinaryPathName $brokerArgs -StartupType Manual -ErrorAction Stop
+New-Service -Name 'GoScreenTime' -BinaryPathName $clientArgs -StartupType Manual -ErrorAction Stop
+sc.exe config GoScreenTime obj= 'NT AUTHORITY\LocalService'
+if ($LASTEXITCODE -ne 0) { throw 'Could not set the test client account' }
+sc.exe sidtype GoScreenTime unrestricted
+if ($LASTEXITCODE -ne 0) { throw 'Could not enable the test client service SID' }
+
+Start-Service -Name 'AppIDSvc' -ErrorAction Stop
+Start-Service -Name 'GoScreenTimePolicy' -ErrorAction Stop
+Start-Service -Name 'GoScreenTime' -ErrorAction Stop
+```
+
+The test client reaches `Running` after the broker accepts the `winver` grant and explicitly rejects an unregistered app ID. Read the effective policy to confirm both collections are `AuditOnly` and the child's executable exceptions include `winver.exe`.
+
+```powershell
+[xml]$effective = Get-AppLockerPolicy -Effective -Xml
+$effective.SelectNodes('/AppLockerPolicy/RuleCollection') |
+    Select-Object Type, EnforcementMode
+$xpath = "/AppLockerPolicy/RuleCollection[@Type='Exe']/FilePathRule[@UserOrGroupSid='$childSid']/Exceptions/FilePathCondition"
+$effective.SelectNodes($xpath) | ForEach-Object { $_.GetAttribute('Path') }
+```
+
+Stop the test client before restarting the broker. The broker should return to `Running` with the same journal hash and no pending policy.
+
+```powershell
+Stop-Service -Name 'GoScreenTime' -ErrorAction Stop
+$before = (Get-FileHash -LiteralPath $journal).Hash
+Restart-Service -Name 'GoScreenTimePolicy' -ErrorAction Stop
+$before -eq (Get-FileHash -LiteralPath $journal).Hash
+$record = Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json
+[bool]$record.pending
+Get-Service -Name 'GoScreenTime', 'GoScreenTimePolicy'
+```
+
+Stop the broker when finished. The audit policy remains installed in Windows. To return the disposable VM to its original state, restore the pre-test checkpoint from the Hyper-V host.
 
 ## Parent menu and usage history
 

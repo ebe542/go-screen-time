@@ -13,6 +13,7 @@ import (
 
 	"golang.org/x/sys/windows/svc"
 
+	"github.com/ebe542/go-screen-time/internal/observationpipe"
 	"github.com/ebe542/go-screen-time/internal/observationservice"
 )
 
@@ -23,16 +24,86 @@ func main() {
 	dbPath := flag.String("db", "", "path to the SQLite usage database")
 	pipeName := flag.String("pipe", `\\.\pipe\go-screen-time-observations`, "local observation pipe")
 	launchBaseline := flag.String("launch-baseline", "", "Windows baseline JSON for the Hyper-V launch control test")
+	probeService := flag.String("launch-probe-service", "", "VM test service mode: server, client, or other-client")
+	probeClient := flag.Bool("launch-probe", false, "send a launch policy probe from the console")
+	brokerConfig := flag.String("launch-broker-config", "", "absolute path to the launch policy broker JSON config")
+	probeGrantChild := flag.String("launch-probe-grant-child", "", "child SID for the launch grants smoke test")
+	brokerJournal := flag.String("launch-broker-journal", "", "absolute path to the launch policy journal")
 	flag.Parse()
-
-	if *configPath == "" || *dbPath == "" {
-		log.Fatal("-config and -db are required")
-	}
 
 	isService, err := svc.IsWindowsService()
 	if err != nil {
 		log.Fatalf("detect Windows service mode: %v", err)
 	}
+
+	if *probeGrantChild != "" && (*probeService != "client" || *probeClient || *brokerConfig != "") {
+		log.Fatal("-launch-probe-grant-child requires -launch-probe-service client")
+	}
+
+	if *brokerConfig != "" {
+		if !isService {
+			log.Fatal("-launch-broker-config requires a registered Windows service")
+		}
+		if *probeService != "" || *probeClient {
+			log.Fatal("choose either launch broker mode or a launch probe mode")
+		}
+
+		handler := serviceHandler{
+			run: func(ctx context.Context, ready func()) error {
+				return runLaunchPolicyBroker(ctx, *brokerConfig, ready,
+					func(ctx context.Context, ready func(), build func(map[string][]string) ([]byte, error)) error {
+						return serveLaunchBrokerImports(ctx, ready, *brokerJournal, build)
+					},
+				)
+			},
+		}
+		if err := svc.Run(observationpipe.LaunchPolicyServiceName, handler); err != nil {
+			log.Fatalf("run launch policy broker service: %v", err)
+		}
+		return
+	}
+
+	if (*brokerConfig == "") != (*brokerJournal == "") {
+		log.Fatal("-launch-broker-config and -launch-broker-journal must be supplied together")
+	}
+
+	if *probeService != "" && *probeClient {
+		log.Fatal("choose one launch probe mode")
+	}
+	if *probeService != "" {
+		if !isService {
+			log.Fatal("-launch-probe-service requires a registered Windows service")
+		}
+		probe := sendLaunchProbe
+		if *probeGrantChild != "" {
+			probe = func(ctx context.Context) error {
+				return sendLaunchGrantSmoke(ctx, *probeGrantChild)
+			}
+		}
+		name, handler, err := launchProbeServiceHandler(*probeService, probe, serveLaunchProbe)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err := svc.Run(name, handler); err != nil {
+			log.Fatalf("run launch probe service: %v", err)
+		}
+		return
+	}
+	if *probeClient {
+		if isService {
+			log.Fatal("-launch-probe requires a console")
+		}
+		if err := sendLaunchProbe(context.Background()); err != nil {
+			log.Fatal(err)
+		}
+		log.Print("Launch policy probe accepted.")
+		return
+	}
+
+	if *configPath == "" || *dbPath == "" {
+		log.Fatal("-config and -db are required")
+	}
+
 	if isService {
 		if *launchBaseline != "" {
 			log.Fatal("-launch-baseline is available only in the Hyper-V console test")

@@ -191,3 +191,53 @@ func launchRuleID(scope string) string {
 	sum[8] = (sum[8] & 0x3f) | 0x80
 	return fmt.Sprintf("%x-%x-%x-%x-%x", sum[:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
 }
+
+// ResolveLaunchAppPaths resolves approved app IDs for a managed child.
+func (r *Registry) ResolveLaunchAppPaths(childSID string, appIDs []string) ([]string, error) {
+	profile, ok := r.profiles[childSID]
+	if !ok {
+		return nil, fmt.Errorf("unknown child SID %q", childSID)
+	}
+
+	appsByID := make(map[string]App, len(profile.Apps))
+	for _, app := range profile.Apps {
+		appsByID[app.ID] = app
+	}
+
+	var paths []string
+	for _, id := range appIDs {
+		app, ok := appsByID[id]
+		if !ok {
+			return nil, fmt.Errorf("unknown app ID %q for child %q", id, childSID)
+		}
+		paths = append(paths, app.ExecutablePaths...)
+	}
+
+	return paths, nil
+}
+
+// BuildGrantedLaunchPolicyXML builds a candidate from a complete set of app grants.
+func BuildGrantedLaunchPolicyXML(
+	registry *Registry,
+	baseline []string,
+	grants map[string][]string,
+) ([]byte, error) {
+	if registry == nil || len(registry.profiles) == 0 {
+		return nil, errors.New("launch policy requires at least one child profile")
+	}
+
+	for sid := range registry.profiles {
+		if _, ok := grants[sid]; !ok {
+			return nil, fmt.Errorf("missing launch grants for child %q", sid)
+		}
+	}
+	for sid, appIDs := range grants {
+		if _, err := registry.ResolveLaunchAppPaths(sid, appIDs); err != nil {
+			return nil, err
+		}
+	}
+
+	return buildLaunchPolicyXML(registry, baseline, func(sid string, app App) (bool, error) {
+		return slices.Contains(grants[sid], app.ID), nil
+	})
+}

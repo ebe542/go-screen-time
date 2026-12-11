@@ -1,6 +1,7 @@
 package observationpipe
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"runtime"
@@ -32,22 +33,30 @@ func (s *Sender) ServerPID() (uint32, error) {
 }
 
 func readPipePeer(handle windows.Handle) (PeerIdentity, error) {
-	type result struct {
-		peer PeerIdentity
-		err  error
+	var peer PeerIdentity
+	err := withPipeClientToken(handle, func(token windows.Token) error {
+		var err error
+		peer, err = readPipePeerIdentity(token)
+		return err
+	})
+	if err != nil {
+		return PeerIdentity{}, err
 	}
-
-	done := make(chan result, 1)
-	go func() {
-		peer, err := readPipePeerOnThread(handle)
-		done <- result{peer: peer, err: err}
-	}()
-
-	got := <-done
-	return got.peer, got.err
+	return peer, nil
 }
 
-func readPipePeerOnThread(handle windows.Handle) (peer PeerIdentity, err error) {
+func withPipeClientToken(handle windows.Handle, check func(windows.Token) error) error {
+	done := make(chan error, 1)
+	go func() {
+		done <- withPipeClientTokenOnThread(handle, check)
+	}()
+	return <-done
+}
+
+func withPipeClientTokenOnThread(
+	handle windows.Handle,
+	check func(windows.Token) error,
+) (err error) {
 	runtime.LockOSThread()
 	canUnlock := true
 	defer func() {
@@ -58,13 +67,12 @@ func readPipePeerOnThread(handle windows.Handle) (peer PeerIdentity, err error) 
 
 	ok, _, callErr := impersonatePipeClient.Call(uintptr(handle))
 	if ok == 0 {
-		return PeerIdentity{}, fmt.Errorf("identify named-pipe client: %w", callErr)
+		return fmt.Errorf("identify named-pipe client: %w", callErr)
 	}
 
 	canUnlock = false
 	defer func() {
 		if revertErr := windows.RevertToSelf(); revertErr != nil {
-			peer = PeerIdentity{}
 			err = errors.Join(err, fmt.Errorf("revert pipe client identity: %w", revertErr))
 			return
 		}
@@ -73,10 +81,14 @@ func readPipePeerOnThread(handle windows.Handle) (peer PeerIdentity, err error) 
 
 	var token windows.Token
 	if err := windows.OpenThreadToken(windows.CurrentThread(), windows.TOKEN_QUERY, true, &token); err != nil {
-		return PeerIdentity{}, fmt.Errorf("open pipe client token: %w", err)
+		return fmt.Errorf("open pipe client token: %w", err)
 	}
 	defer token.Close()
 
+	return check(token)
+}
+
+func readPipePeerIdentity(token windows.Token) (PeerIdentity, error) {
 	user, err := token.GetTokenUser()
 	if err != nil {
 		return PeerIdentity{}, fmt.Errorf("read pipe client SID: %w", err)
@@ -101,4 +113,50 @@ func readPipePeerOnThread(handle windows.Handle) (peer PeerIdentity, err error) 
 		SID:       user.User.Sid.String(),
 		SessionID: strconv.FormatUint(uint64(sessionID), 10),
 	}, nil
+}
+
+func tokenHasEnabledServiceSID(groups []windows.SIDAndAttributes, serviceSID *windows.SID) bool {
+	if serviceSID == nil {
+		return false
+	}
+
+	for _, group := range groups {
+		if group.Sid == nil ||
+			group.Attributes&windows.SE_GROUP_ENABLED == 0 ||
+			group.Attributes&windows.SE_GROUP_USE_FOR_DENY_ONLY != 0 {
+			continue
+		}
+		if group.Sid.Equals(serviceSID) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (r *Receiver) readLaunchPolicyFrame(ctx context.Context, serviceSID *windows.SID) ([]byte, error) {
+	payload, err := readFrame(ctx, r.conn)
+	if err != nil {
+		return nil, err
+	}
+
+	handle, ok := r.conn.(interface{ Fd() uintptr })
+	if !ok {
+		return nil, errors.New("pipe handle unavailable")
+	}
+
+	err = withPipeClientToken(windows.Handle(handle.Fd()), func(token windows.Token) error {
+		groups, err := token.GetTokenGroups()
+		if err != nil {
+			return fmt.Errorf("read pipe client token groups: %w", err)
+		}
+		if !tokenHasEnabledServiceSID(groups.AllGroups(), serviceSID) {
+			return errors.New("pipe client token is missing the required enabled service SID")
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return payload, nil
 }
