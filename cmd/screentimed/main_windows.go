@@ -29,6 +29,7 @@ func main() {
 	brokerConfig := flag.String("launch-broker-config", "", "absolute path to the launch policy broker JSON config")
 	probeGrantChild := flag.String("launch-probe-grant-child", "", "child SID for the launch grants smoke test")
 	brokerJournal := flag.String("launch-broker-journal", "", "absolute path to the launch policy journal")
+	probeRevoke := flag.Bool("launch-probe-revoke", false, "send an empty grant list in the launch grants smoke test")
 	flag.Parse()
 
 	isService, err := svc.IsWindowsService()
@@ -38,6 +39,10 @@ func main() {
 
 	if *probeGrantChild != "" && (*probeService != "client" || *probeClient || *brokerConfig != "") {
 		log.Fatal("-launch-probe-grant-child requires -launch-probe-service client")
+	}
+
+	if *probeRevoke && *probeGrantChild == "" {
+		log.Fatal("-launch-probe-revoke requires -launch-probe-grant-child")
 	}
 
 	if *brokerConfig != "" {
@@ -77,6 +82,9 @@ func main() {
 		probe := sendLaunchProbe
 		if *probeGrantChild != "" {
 			probe = func(ctx context.Context) error {
+				if *probeRevoke {
+					return checkLaunchRevokeSmoke(ctx, *probeGrantChild, sendLaunchSmokeGrants)
+				}
 				return sendLaunchGrantSmoke(ctx, *probeGrantChild)
 			}
 		}

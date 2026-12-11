@@ -136,17 +136,30 @@ func checkLaunchGrantSmoke(
 	}
 }
 
+func checkLaunchRevokeSmoke(
+	ctx context.Context,
+	childSID string,
+	send func(context.Context, map[string][]string) error,
+) error {
+	if err := send(ctx, map[string][]string{childSID: {}}); err != nil {
+		return fmt.Errorf("submit empty launch grants: %w", err)
+	}
+	return nil
+}
+
 func sendLaunchGrantSmoke(ctx context.Context, childSID string) error {
-	return checkLaunchGrantSmoke(ctx, childSID, func(ctx context.Context, grants map[string][]string) error {
-		requestCtx, cancel := context.WithTimeout(ctx, 2*time.Minute+15*time.Second)
-		defer cancel()
+	return checkLaunchGrantSmoke(ctx, childSID, sendLaunchSmokeGrants)
+}
 
-		sender, err := observationpipe.Dial(requestCtx, launchPolicyProbePipe)
-		if err != nil {
-			return fmt.Errorf("connect to launch policy broker: %w", err)
-		}
-		defer sender.Close()
+func sendLaunchSmokeGrants(ctx context.Context, grants map[string][]string) error {
+	requestCtx, cancel := context.WithTimeout(ctx, 2*time.Minute+15*time.Second)
+	defer cancel()
 
-		return sender.BuildLaunchPolicyGrants(requestCtx, grants)
-	})
+	sender, err := observationpipe.Dial(requestCtx, launchPolicyProbePipe)
+	if err != nil {
+		return fmt.Errorf("connect to launch policy broker: %w", err)
+	}
+	defer sender.Close()
+
+	return sender.BuildLaunchPolicyGrants(requestCtx, grants)
 }

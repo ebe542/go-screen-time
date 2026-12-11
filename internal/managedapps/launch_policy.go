@@ -61,7 +61,7 @@ type launchVersionRangeXML struct {
 
 // BuildLaunchPolicyXML builds an audit-only policy from configured apps.
 func BuildLaunchPolicyXML(registry *Registry, baseline []string) ([]byte, error) {
-	return buildLaunchPolicyXML(registry, baseline, nil)
+	return buildLaunchPolicyXML(registry, baseline, "AuditOnly", nil)
 }
 
 // BuildAvailableLaunchPolicyXML includes only apps currently allowed to run.
@@ -72,7 +72,7 @@ func BuildAvailableLaunchPolicyXML(
 	at time.Time,
 	breakStartedAt func(string) time.Time,
 ) ([]byte, error) {
-	return buildLaunchPolicyXML(registry, baseline, func(sid string, app App) (bool, error) {
+	return buildLaunchPolicyXML(registry, baseline, "AuditOnly", func(sid string, app App) (bool, error) {
 		decision, err := registry.EvaluateAccess(
 			store, sid, app.ExecutablePaths[0], at, breakStartedAt(sid),
 		)
@@ -83,6 +83,7 @@ func BuildAvailableLaunchPolicyXML(
 func buildLaunchPolicyXML(
 	registry *Registry,
 	baseline []string,
+	exeMode string,
 	allowApp func(sid string, app App) (bool, error),
 ) ([]byte, error) {
 	if registry == nil || len(registry.profiles) == 0 {
@@ -141,7 +142,7 @@ func buildLaunchPolicyXML(
 		Collections: []launchCollectionXML{
 			{
 				Type:  "Exe",
-				Mode:  "AuditOnly",
+				Mode:  exeMode,
 				Rules: rules,
 			},
 			{
@@ -216,12 +217,25 @@ func (r *Registry) ResolveLaunchAppPaths(childSID string, appIDs []string) ([]st
 	return paths, nil
 }
 
-// BuildGrantedLaunchPolicyXML builds a candidate from a complete set of app grants.
+// BuildGrantedLaunchPolicyXML builds an audit policy from a complete set of app grants.
 func BuildGrantedLaunchPolicyXML(
 	registry *Registry,
 	baseline []string,
 	grants map[string][]string,
 ) ([]byte, error) {
+	return BuildGrantedLaunchPolicyXMLWithMode(registry, baseline, grants, "AuditOnly")
+}
+
+// BuildGrantedLaunchPolicyXMLWithMode sets the executable enforcement mode.
+func BuildGrantedLaunchPolicyXMLWithMode(
+	registry *Registry,
+	baseline []string,
+	grants map[string][]string,
+	exeMode string,
+) ([]byte, error) {
+	if exeMode != "AuditOnly" && exeMode != "Enabled" {
+		return nil, fmt.Errorf("invalid executable enforcement mode %q", exeMode)
+	}
 	if registry == nil || len(registry.profiles) == 0 {
 		return nil, errors.New("launch policy requires at least one child profile")
 	}
@@ -237,7 +251,7 @@ func BuildGrantedLaunchPolicyXML(
 		}
 	}
 
-	return buildLaunchPolicyXML(registry, baseline, func(sid string, app App) (bool, error) {
+	return buildLaunchPolicyXML(registry, baseline, exeMode, func(sid string, app App) (bool, error) {
 		return slices.Contains(grants[sid], app.ID), nil
 	})
 }

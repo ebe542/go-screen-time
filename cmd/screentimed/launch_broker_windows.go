@@ -16,8 +16,9 @@ import (
 )
 
 type launchBrokerConfig struct {
-	Baseline []string            `json:"baseline"`
-	Children []launchBrokerChild `json:"children"`
+	ExeEnforcementMode string              `json:"exe_enforcement_mode"`
+	Baseline           []string            `json:"baseline"`
+	Children           []launchBrokerChild `json:"children"`
 }
 
 type launchBrokerChild struct {
@@ -56,6 +57,15 @@ func runLaunchPolicyBroker(
 		return errors.New("launch broker config must contain exactly one JSON document")
 	}
 
+	exeMode := config.ExeEnforcementMode
+	switch exeMode {
+	case "":
+		exeMode = "AuditOnly"
+	case "AuditOnly", "Enabled":
+	default:
+		return fmt.Errorf("invalid exe_enforcement_mode %q", exeMode)
+	}
+
 	profiles := make([]managedapps.ChildProfile, 0, len(config.Children))
 	for _, child := range config.Children {
 		sid, err := windows.StringToSid(child.SID)
@@ -87,6 +97,6 @@ func runLaunchPolicyBroker(
 	}
 
 	return serve(ctx, ready, func(grants map[string][]string) ([]byte, error) {
-		return managedapps.BuildGrantedLaunchPolicyXML(registry, config.Baseline, grants)
+		return managedapps.BuildGrantedLaunchPolicyXMLWithMode(registry, config.Baseline, grants, exeMode)
 	})
 }

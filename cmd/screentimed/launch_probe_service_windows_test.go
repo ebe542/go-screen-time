@@ -62,6 +62,51 @@ func TestLaunchGrantSmokeClientReadiness(t *testing.T) {
 	}
 }
 
+func TestLaunchRevokeSmokeClientReadiness(t *testing.T) {
+	const child = "S-1-5-21-100-200-300-1001"
+	for _, tt := range []struct {
+		name    string
+		sendErr error
+	}{
+		{name: "accepted"},
+		{name: "rejected", sendErr: observationpipe.ErrLaunchPolicyGrantsRejected},
+		{name: "transport failure", sendErr: errors.New("test pipe unavailable")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			calls := 0
+			_, handler, err := launchProbeServiceHandler("client", func(ctx context.Context) error {
+				return checkLaunchRevokeSmoke(ctx, child, func(_ context.Context, grants map[string][]string) error {
+					calls++
+					want := map[string][]string{child: {}}
+					if !reflect.DeepEqual(grants, want) {
+						t.Errorf("sent %v, want an explicit empty grant list for %s", grants, child)
+					}
+					return tt.sendErr
+				})
+			}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ready := false
+			err = handler.run(ctx, func() {
+				ready = true
+				cancel()
+			})
+			wantReady := tt.sendErr == nil
+			wantErr := tt.sendErr
+			if wantReady {
+				wantErr = context.Canceled
+			}
+			if calls != 1 || ready != wantReady || !errors.Is(err, wantErr) {
+				t.Errorf("calls = %d, ready = %t, error = %v, want 1 call, ready = %t and error matching %v",
+					calls, ready, err, wantReady, wantErr)
+			}
+		})
+	}
+}
+
 func TestLaunchProbeServiceMode(t *testing.T) {
 	denied := errors.New("test probe denied")
 	for _, tt := range []struct {

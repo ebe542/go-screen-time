@@ -399,13 +399,15 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
 
 The release requires launch-time enforcement for managed child accounts. The policy must preserve an administrator-controlled Windows baseline for sign-in, the desktop, and sign-out, and allow the installed session helper. Parents manage permitted apps per child. The service uses the child SID to scope launch rules and keeps parent app edits separate from the Windows baseline.
 
-The registered `GoScreenTimePolicy` broker currently imports executable and packaged-app rule collections in `AuditOnly` mode. It runs as `LocalSystem`. Its local pipe restricts connections to the enrolled `GoScreenTime` service SID and checks that SID in the client's Windows token. The client verifies the broker's registered service process before sending grants.
+The registered `GoScreenTimePolicy` broker runs as `LocalSystem`. Its local pipe restricts connections to the enrolled `GoScreenTime` service SID and checks that SID in the client's Windows token. The client verifies the broker's registered service process before sending grants.
+
+The broker configuration accepts `exe_enforcement_mode` with a value of `AuditOnly` or `Enabled`. Omitting the setting defaults to `AuditOnly`. The packaged-app collection uses `AuditOnly` in both modes. The broker reads the configuration at startup and applies the configured mode with the next successful grant request.
 
 The broker receives a complete list of approved app IDs for every managed child SID and resolves them against its own administrator-controlled configuration. An empty app list retains the Windows baseline for that child. A missing child, unknown child, or unknown app ID rejects the entire request before any Windows policy change.
 
 The broker checks the local and effective AppLocker policies against its journal before opening the pipe. A first start without a journal requires empty local and effective policies. An import records the candidate as pending before modifying Windows. The broker acknowledges the request after verifying the effective policy and saving the confirmed state. On import failure it attempts to restore and verify the previous policy. A failed restoration or a failed journal confirmation after import blocks further imports in that process.
 
-Time-driven grants from the regular monitoring service and launch-time enforcement through the registered broker remain release work. Validate that approved apps can launch, unlisted executables are blocked for managed children, and unmanaged accounts retain access before enabling enforcement.
+The registered broker's executable enforcement was verified in a Windows 11 VM. With the VM's Windows baseline in place, the managed child could sign in and out and launch `winver.exe` while it was granted. An empty grant list removed that exception and Windows blocked the next launch for the child. An unmanaged administrator could still sign in, launch `winver.exe`, and sign out. Time-driven grants from the regular monitoring service remain release work.
 
 ### Broker audit smoke test
 
