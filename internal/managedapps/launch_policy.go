@@ -73,10 +73,7 @@ func BuildAvailableLaunchPolicyXML(
 	breakStartedAt func(string) time.Time,
 ) ([]byte, error) {
 	return buildLaunchPolicyXML(registry, baseline, "AuditOnly", func(sid string, app App) (bool, error) {
-		decision, err := registry.EvaluateAccess(
-			store, sid, app.ExecutablePaths[0], at, breakStartedAt(sid),
-		)
-		return decision == AccessAllowed, err
+		return registry.launchAppAllowed(store, sid, app, at, breakStartedAt(sid))
 	})
 }
 
@@ -254,4 +251,47 @@ func BuildGrantedLaunchPolicyXMLWithMode(
 	return buildLaunchPolicyXML(registry, baseline, exeMode, func(sid string, app App) (bool, error) {
 		return slices.Contains(grants[sid], app.ID), nil
 	})
+}
+
+// BuildAvailableLaunchGrants lists the app IDs currently allowed for each child.
+func BuildAvailableLaunchGrants(
+	registry *Registry,
+	store AccessStore,
+	at time.Time,
+	breakStartedAt func(string) time.Time,
+) (map[string][]string, error) {
+	if registry == nil || len(registry.profiles) == 0 {
+		return nil, errors.New("launch policy requires at least one child profile")
+	}
+
+	grants := make(map[string][]string, len(registry.profiles))
+	for sid, profile := range registry.profiles {
+		appIDs := make([]string, 0, len(profile.Apps))
+		for _, app := range profile.Apps {
+			if len(app.ExecutablePaths) == 0 {
+				continue
+			}
+			allowed, err := registry.launchAppAllowed(store, sid, app, at, breakStartedAt(sid))
+			if err != nil {
+				return nil, fmt.Errorf("evaluate launch access for child %q, app %q: %w", sid, app.ID, err)
+			}
+			if allowed {
+				appIDs = append(appIDs, app.ID)
+			}
+		}
+		slices.Sort(appIDs)
+		grants[sid] = appIDs
+	}
+	return grants, nil
+}
+
+func (r *Registry) launchAppAllowed(
+	store AccessStore,
+	sid string,
+	app App,
+	at time.Time,
+	breakStartedAt time.Time,
+) (bool, error) {
+	decision, err := r.EvaluateAccess(store, sid, app.ExecutablePaths[0], at, breakStartedAt)
+	return decision == AccessAllowed, err
 }

@@ -3,10 +3,58 @@ package observationservice
 import (
 	"context"
 	"errors"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
 )
+
+func TestLaunchGrantUpdaterSendsSnapshotsAndRetries(t *testing.T) {
+	const child = "S-1-5-21-100-200-300-1001"
+	start := time.Date(2026, time.December, 11, 15, 0, 0, 0, time.UTC)
+	expires := start.Add(time.Minute)
+	pipeErr := errors.New("test pipe unavailable")
+	var sendErr error
+	var sent []map[string][]string
+
+	updater := newLaunchGrantUpdater(
+		func(at time.Time) (map[string][]string, error) {
+			ids := []string{}
+			if at.Before(expires) {
+				ids = append(ids, "winver")
+			}
+			return map[string][]string{child: ids}, nil
+		},
+		func(_ context.Context, grants map[string][]string) error {
+			sent = append(sent, grants)
+			return sendErr
+		},
+	)
+
+	for _, step := range []struct {
+		name string
+		at   time.Time
+		err  error
+		want []map[string][]string
+	}{
+		{name: "send initial grants", at: start, want: []map[string][]string{{child: {"winver"}}}},
+		{name: "skip unchanged grants", at: start.Add(time.Second)},
+		{name: "revoke after expiry", at: expires, err: pipeErr, want: []map[string][]string{{child: {}}}},
+		{name: "retry revoke", at: expires.Add(time.Second), want: []map[string][]string{{child: {}}}},
+		{name: "skip confirmed revoke", at: expires.Add(2 * time.Second)},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			sent = nil
+			sendErr = step.err
+			if err := updater.Update(context.Background(), step.at); !errors.Is(err, step.err) {
+				t.Errorf("update error = %v, want %v", err, step.err)
+			}
+			if !reflect.DeepEqual(sent, step.want) {
+				t.Errorf("sent snapshots = %#v, want %#v", sent, step.want)
+			}
+		})
+	}
+}
 
 func TestLaunchPolicyUpdaterAppliesChangesAndRetriesFailures(t *testing.T) {
 	ctx := context.Background()

@@ -30,11 +30,17 @@ func main() {
 	probeGrantChild := flag.String("launch-probe-grant-child", "", "child SID for the launch grants smoke test")
 	brokerJournal := flag.String("launch-broker-journal", "", "absolute path to the launch policy journal")
 	probeRevoke := flag.Bool("launch-probe-revoke", false, "send an empty grant list in the launch grants smoke test")
+	enableLaunchBroker := flag.Bool("enable-launch-broker", false, "publish launch grants from the registered observation service")
 	flag.Parse()
 
 	isService, err := svc.IsWindowsService()
 	if err != nil {
 		log.Fatalf("detect Windows service mode: %v", err)
+	}
+
+	if *enableLaunchBroker &&
+		(!isService || *brokerConfig != "" || *probeService != "" || *probeClient || *launchBaseline != "") {
+		log.Fatal("-enable-launch-broker requires the regular registered observation service")
 	}
 
 	if *probeGrantChild != "" && (*probeService != "client" || *probeClient || *brokerConfig != "") {
@@ -43,6 +49,10 @@ func main() {
 
 	if *probeRevoke && *probeGrantChild == "" {
 		log.Fatal("-launch-probe-revoke requires -launch-probe-grant-child")
+	}
+
+	if (*brokerConfig == "") != (*brokerJournal == "") {
+		log.Fatal("-launch-broker-config and -launch-broker-journal must be supplied together")
 	}
 
 	if *brokerConfig != "" {
@@ -66,10 +76,6 @@ func main() {
 			log.Fatalf("run launch policy broker service: %v", err)
 		}
 		return
-	}
-
-	if (*brokerConfig == "") != (*brokerJournal == "") {
-		log.Fatal("-launch-broker-config and -launch-broker-journal must be supplied together")
 	}
 
 	if *probeService != "" && *probeClient {
@@ -120,6 +126,12 @@ func main() {
 			run: func(ctx context.Context, ready func()) error {
 				if !filepath.IsAbs(*configPath) || !filepath.IsAbs(*dbPath) {
 					return errors.New("windows service requires absolute -config and -db paths")
+				}
+				if *enableLaunchBroker {
+					return observationservice.RunWithLaunchBroker(
+						ctx, *configPath, *dbPath, *pipeName, launchPolicyProbePipe,
+						time.Local, logReport, ready,
+					)
 				}
 				return observationservice.RunWithReadiness(
 					ctx, *configPath, *dbPath, *pipeName, time.Local, logReport, ready,

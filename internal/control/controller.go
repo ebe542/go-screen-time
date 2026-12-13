@@ -135,3 +135,15 @@ func (c *Controller) BuildLaunchPolicyXML(baseline []string, at time.Time) ([]by
 		},
 	)
 }
+
+// BuildLaunchGrants returns the app IDs currently allowed for each managed child.
+func (c *Controller) BuildLaunchGrants(at time.Time) (map[string][]string, error) {
+	return managedapps.BuildAvailableLaunchGrants(
+		c.activeRules.Registry(),
+		c.store,
+		at,
+		func(childID string) time.Time {
+			return c.tracker.BreakState(childID).StartedAt
+		},
+	)
+}

@@ -384,6 +384,8 @@ If Windows has just created the shortcut, repeat `Get-StartApps` after a short d
 
 To check notification delivery independently of usage tracking, send a sample toast from the same Windows PowerShell 5.1 session. Look for the banner or the entry in `Win+N`.
 
+The session helper currently starts Windows PowerShell to display a warning toast. When the child's executable policy blocks PowerShell, the warning and the delivery error appear in the helper console.
+
 ```powershell
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime] | Out-Null
 [Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType=WindowsRuntime] | Out-Null
@@ -407,7 +409,9 @@ The broker receives a complete list of approved app IDs for every managed child 
 
 The broker checks the local and effective AppLocker policies against its journal before opening the pipe. A first start without a journal requires empty local and effective policies. An import records the candidate as pending before modifying Windows. The broker acknowledges the request after verifying the effective policy and saving the confirmed state. On import failure it attempts to restore and verify the previous policy. A failed restoration or a failed journal confirmation after import blocks further imports in that process.
 
-The registered broker's executable enforcement was verified in a Windows 11 VM. With the VM's Windows baseline in place, the managed child could sign in and out and launch `winver.exe` while it was granted. An empty grant list removed that exception and Windows blocked the next launch for the child. An unmanaged administrator could still sign in, launch `winver.exe`, and sign out. Time-driven grants from the regular monitoring service remain release work.
+The registered broker's executable enforcement was verified in a Windows 11 VM. With the VM's Windows baseline in place, the managed child could sign in and out and launch `winver.exe` while it was granted. An empty grant list removed that exception and Windows blocked the next launch for the child. An unmanaged administrator could still sign in, launch `winver.exe`, and sign out.
+
+Start the registered observation service with `-enable-launch-broker` to publish launch grants through the broker pipe. Use matching child SIDs and enroll the observation profile's app IDs in the broker configuration. The service queues the initial grant list at startup and recalculates it every five seconds. A failed transfer is retried on a later update. In the Windows 11 VM, the initial grant let the child start `winver.exe`. At the one-minute foreground limit, the session helper closed the window and the broker removed the exception. Windows then blocked a new launch while both services remained running.
 
 ### Broker audit smoke test
 

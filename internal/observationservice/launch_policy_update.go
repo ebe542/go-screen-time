@@ -3,6 +3,7 @@ package observationservice
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"time"
 )
@@ -19,6 +20,28 @@ func newLaunchPolicyUpdater(
 	apply func(context.Context, []byte) error,
 ) *launchPolicyUpdater {
 	return &launchPolicyUpdater{build: build, apply: apply}
+}
+
+func newLaunchGrantUpdater(
+	build func(time.Time) (map[string][]string, error),
+	send func(context.Context, map[string][]string) error,
+) *launchPolicyUpdater {
+	return newLaunchPolicyUpdater(
+		func(at time.Time) ([]byte, error) {
+			grants, err := build(at)
+			if err != nil {
+				return nil, err
+			}
+			return json.Marshal(grants)
+		},
+		func(ctx context.Context, data []byte) error {
+			var grants map[string][]string
+			if err := json.Unmarshal(data, &grants); err != nil {
+				return fmt.Errorf("decode launch grant snapshot: %w", err)
+			}
+			return send(ctx, grants)
+		},
+	)
 }
 
 // Update builds and applies the policy synchronously during startup.

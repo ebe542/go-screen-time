@@ -21,9 +21,10 @@ import (
 const maximumObservationGap = 15 * time.Second
 
 type launchControlOptions struct {
-	baseline []string
-	backend  launchPolicyBackend
-	interval time.Duration
+	baseline   []string
+	backend    launchPolicyBackend
+	interval   time.Duration
+	brokerPipe string
 }
 
 // RunWithReadiness starts the configured pipes and reports when they are open.
@@ -36,6 +37,20 @@ func RunWithReadiness(
 ) error {
 	return RunWithParentPipe(ctx, configPath, dbPath, pipeName, pipeName+"-parent",
 		location, report, ready)
+}
+
+// RunWithLaunchBroker starts the observation service and publishes launch grants.
+func RunWithLaunchBroker(
+	ctx context.Context,
+	configPath, dbPath, pipeName, brokerPipe string,
+	location *time.Location,
+	report func(Report),
+	ready func(),
+) error {
+	return runWithParentPipe(
+		ctx, configPath, dbPath, pipeName, pipeName+"-parent", location, report, ready,
+		&launchControlOptions{brokerPipe: brokerPipe, interval: 5 * time.Second},
+	)
 }
 
 func RunWithParentPipe(
@@ -134,7 +149,28 @@ func runWithParentPipe(
 
 	var updater *launchPolicyUpdater
 	var ticks <-chan time.Time
-	if launch != nil {
+	if launch != nil && launch.brokerPipe != "" {
+		updater = newLaunchGrantUpdater(
+			controller.BuildLaunchGrants,
+			func(ctx context.Context, grants map[string][]string) error {
+				dialCtx, cancelDial := context.WithTimeout(ctx, 5*time.Second)
+				sender, err := observationpipe.Dial(dialCtx, launch.brokerPipe)
+				cancelDial()
+				if err != nil {
+					return fmt.Errorf("connect to launch policy broker: %w", err)
+				}
+				defer sender.Close()
+
+				requestCtx, cancelRequest := context.WithTimeout(ctx, 2*time.Minute+15*time.Second)
+				defer cancelRequest()
+				return sender.BuildLaunchPolicyGrants(requestCtx, grants)
+			},
+		)
+
+		ticker := time.NewTicker(launch.interval)
+		defer ticker.Stop()
+		ticks = ticker.C
+	} else if launch != nil {
 		if launch.backend == nil || launch.interval <= 0 {
 			return fmt.Errorf("launch control requires a backend and a positive update interval")
 		}

@@ -105,13 +105,17 @@ func serveWithLaunchPolicy(
 	if updater == nil {
 		ticks = nil
 	} else {
-		// Finish the initial update before giving the worker ownership of imports.
-		if err := updater.Update(runCtx, now()); err != nil && report != nil {
-			report(Report{Err: err})
-		}
-
 		pendingPolicy = make(chan []byte, 1)
 		importErrors = make(chan error)
+
+		initial, err := updater.buildPolicy(now())
+		if err != nil {
+			if report != nil {
+				report(Report{Err: err})
+			}
+		} else {
+			pendingPolicy <- bytes.Clone(initial)
+		}
 		workers.Go(func() {
 			for {
 				select {

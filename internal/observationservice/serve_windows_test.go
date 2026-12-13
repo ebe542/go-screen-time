@@ -21,7 +21,7 @@ import (
 	"github.com/ebe542/go-screen-time/internal/tracking"
 )
 
-func TestServeAnswersObservationsDuringLaunchPolicyImport(t *testing.T) {
+func TestServeAnswersObservationsDuringInitialAndLaterLaunchGrantSends(t *testing.T) {
 	sid, sessionID := testWindowsIdentity(t)
 	const executable = `C:\Games\Example\game.exe`
 	start := time.Date(2026, time.November, 27, 15, 0, 0, 0, time.UTC)
@@ -44,20 +44,30 @@ func TestServeAnswersObservationsDuringLaunchPolicyImport(t *testing.T) {
 	defer cancel()
 	ticks := make(chan time.Time)
 	initialImport := make(chan struct{})
+	finishInitial := make(chan struct{})
 	slowImport := make(chan struct{})
 	var clock atomic.Int64
 	clock.Store(start.UnixNano())
-	updater := newLaunchPolicyUpdater(
-		func(at time.Time) ([]byte, error) {
+	updater := newLaunchGrantUpdater(
+		func(at time.Time) (map[string][]string, error) {
 			if at.Equal(start) {
-				return []byte("initial"), nil
+				return map[string][]string{sid: {"game"}}, nil
 			}
-			return []byte("changed"), nil
+			return map[string][]string{sid: {}}, nil
 		},
-		func(ctx context.Context, data []byte) error {
-			if string(data) == "initial" {
+		func(ctx context.Context, grants map[string][]string) error {
+			ids, ok := grants[sid]
+			if len(grants) != 1 || !ok || ids == nil {
+				t.Errorf("sent grants = %#v, want an explicit list for %s", grants, sid)
+			}
+			if len(ids) == 1 && ids[0] == "game" {
 				close(initialImport)
-				return nil
+				select {
+				case <-finishInitial:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			}
 			close(slowImport)
 			<-ctx.Done()
@@ -108,6 +118,7 @@ func TestServeAnswersObservationsDuringLaunchPolicyImport(t *testing.T) {
 		}
 	}
 	observe()
+	close(finishInitial)
 	at := start.Add(time.Second)
 	clock.Store(at.UnixNano())
 	select {
