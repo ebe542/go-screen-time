@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +18,66 @@ import (
 
 	"github.com/ebe542/go-screen-time/internal/tracking"
 )
+
+func TestListenerAcceptCompletesWhenCancellationCloseNeedsAnotherSignal(t *testing.T) {
+	raw := &closeSignalTestListener{
+		acceptStarted: make(chan struct{}),
+		firstClose:    make(chan struct{}),
+		closed:        make(chan struct{}),
+	}
+	t.Cleanup(raw.finishClose)
+	listener := &Listener{listener: raw}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := listener.Accept(ctx)
+		done <- err
+	}()
+	select {
+	case <-raw.acceptStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Accept did not reach the underlying listener")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("Accept returned %v, want context cancellation", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Accept waited for the first Close without sending a second close signal")
+	}
+}
+
+type closeSignalTestListener struct {
+	net.Listener
+	acceptStarted chan struct{}
+	firstClose    chan struct{}
+	closed        chan struct{}
+	closeCalls    atomic.Int32
+	finishOnce    sync.Once
+}
+
+func (l *closeSignalTestListener) Accept() (net.Conn, error) {
+	close(l.acceptStarted)
+	<-l.firstClose
+	return nil, errors.New("test connection attempt ended without closing the listener")
+}
+
+func (l *closeSignalTestListener) Close() error {
+	if l.closeCalls.Add(1) == 1 {
+		close(l.firstClose)
+		<-l.closed
+	} else {
+		l.finishClose()
+	}
+	return nil
+}
+
+func (l *closeSignalTestListener) finishClose() {
+	l.finishOnce.Do(func() { close(l.closed) })
+}
 
 func TestNamedPipeDeliversBonusRequestWithWindowsIdentity(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

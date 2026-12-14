@@ -103,6 +103,15 @@ func (l *Listener) Accept(ctx context.Context) (*Receiver, error) {
 
 	conn, err := l.listener.Accept()
 	if !stop() {
+		if err != nil {
+			select {
+			case <-finished:
+			default:
+				// A failed accept can leave go-winio listening after it has
+				// consumed the cancellation callback's close signal.
+				_ = l.Close()
+			}
+		}
 		<-finished
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {

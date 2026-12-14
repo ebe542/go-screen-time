@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -458,7 +459,9 @@ func TestRunWithParentPipeLifecycle(t *testing.T) {
 					t.Errorf("service stopped with %v, want context.Canceled", err)
 				}
 			case <-time.After(3 * time.Second):
-				t.Fatal("service did not stop after cancellation")
+				stack := make([]byte, 64<<10)
+				n := runtime.Stack(stack, true)
+				t.Fatalf("service did not stop after cancellation\n%s", stack[:n])
 			}
 			if parent != nil {
 				readCtx, stop := context.WithTimeout(context.Background(), time.Second)
