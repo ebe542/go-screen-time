@@ -4,39 +4,53 @@ import (
 	"context"
 	"encoding/xml"
 	"errors"
-	"io"
-	"slices"
 	"strings"
 	"testing"
 	"time"
 
-	"golang.org/x/sys/windows"
-
 	"github.com/ebe542/go-screen-time/internal/control"
 )
 
-func TestNewWarningToastCommand(t *testing.T) {
-	const powershell = `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`
-	const payload = `<toast><text>Über &amp; Co.exe</text></toast>`
-	ctx := context.Background()
-	cmd := newWarningToastCommand(ctx, powershell, []byte(payload))
-	other := newWarningToastCommand(ctx, powershell, []byte(`<toast/>`))
-	if cmd.Path != powershell || !slices.Equal(cmd.Args, other.Args) {
-		t.Fatalf("PowerShell command varies with payload or uses unexpected executable: %q, %q", cmd.Path, cmd.Args)
+func TestShowNativeWarningToastRespectsCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := showNativeWarningToast(ctx, "GoScreenTime.SessionHelper", []byte("<toast/>"))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("show native warning toast = %v, want context cancellation", err)
 	}
-	if !slices.Contains(cmd.Args, "-NoProfile") || !slices.Contains(cmd.Args, "-NonInteractive") ||
-		!strings.Contains(strings.Join(cmd.Args, " "), "GoScreenTime.SessionHelper") {
-		t.Errorf("PowerShell command is missing notification options: %q", cmd.Args)
-	}
-	if cmd.SysProcAttr == nil || cmd.SysProcAttr.CreationFlags&windows.CREATE_NO_WINDOW == 0 {
-		t.Error("PowerShell command can open a console window")
-	}
-	if cmd.Stdin == nil {
-		t.Fatal("PowerShell command has no standard input")
-	}
-	got, err := io.ReadAll(cmd.Stdin)
-	if err != nil || string(got) != payload {
-		t.Errorf("standard input = %q, error = %v, want %q", got, err, payload)
+}
+
+func TestDeliverWarningToast(t *testing.T) {
+	deliveryErr := errors.New("test WinRT delivery failed")
+	for _, tt := range []struct {
+		name string
+		err  error
+	}{
+		{name: "delivered"},
+		{name: "delivery failed", err: deliveryErr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := 0
+			err := deliverWarningToast(context.Background(), "Über & Co.exe", 22500*time.Millisecond,
+				func(ctx context.Context, appID string, payload []byte) error {
+					calls++
+					if _, ok := ctx.Deadline(); !ok {
+						t.Error("toast delivery has no deadline")
+					}
+					if appID != "GoScreenTime.SessionHelper" {
+						t.Errorf("app ID = %q, want GoScreenTime.SessionHelper", appID)
+					}
+					if !strings.Contains(string(payload), "<text>Über &amp; Co.exe</text>") ||
+						!strings.Contains(string(payload), "<text>Noch 23 Sekunden</text>") {
+						t.Errorf("unexpected warning XML: %s", payload)
+					}
+					return tt.err
+				})
+			if calls != 1 || !errors.Is(err, tt.err) {
+				t.Errorf("delivery calls = %d, error = %v, want 1 call and error matching %v", calls, err, tt.err)
+			}
+		})
 	}
 }
 

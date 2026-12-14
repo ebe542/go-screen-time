@@ -1,16 +1,11 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/xml"
 	"fmt"
-	"os/exec"
 	"path/filepath"
-	"syscall"
 	"time"
-
-	"golang.org/x/sys/windows"
 
 	"github.com/ebe542/go-screen-time/internal/control"
 )
@@ -57,52 +52,30 @@ func buildWarningToastXML(appName string, remaining time.Duration) ([]byte, erro
 	return xml.Marshal(toast)
 }
 
-const warningToastScript = `
-$ErrorActionPreference = 'Stop'
-[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime] | Out-Null
-[Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType=WindowsRuntime] | Out-Null
-[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType=WindowsRuntime] | Out-Null
-
-$reader = [System.IO.StreamReader]::new(
-    [Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8)
-try {
-    $xml = [Windows.Data.Xml.Dom.XmlDocument]::new()
-    $xml.LoadXml($reader.ReadToEnd())
-    $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
-    [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('GoScreenTime.SessionHelper').Show($toast)
-} finally {
-    $reader.Dispose()
-}
-`
-
-func newWarningToastCommand(ctx context.Context, powershell string, payload []byte) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, powershell,
-		"-NoProfile", "-NonInteractive", "-Command", warningToastScript)
-	cmd.Stdin = bytes.NewReader(payload)
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
-	return cmd
-}
-
 func showWarningToast(ctx context.Context, appName string, remaining time.Duration) error {
+	return deliverWarningToast(ctx, appName, remaining, showNativeWarningToast)
+}
+
+func deliverWarningToast(
+	ctx context.Context,
+	appName string,
+	remaining time.Duration,
+	show func(context.Context, string, []byte) error,
+) error {
 	payload, err := buildWarningToastXML(appName, remaining)
 	if err != nil {
 		return fmt.Errorf("build warning toast: %w", err)
 	}
-	systemDir, err := windows.GetSystemDirectory()
-	if err != nil {
-		return fmt.Errorf("find Windows system directory: %w", err)
-	}
-	powershell := filepath.Join(systemDir, "WindowsPowerShell", "v1.0", "powershell.exe")
 
 	toastCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
-	output, err := newWarningToastCommand(toastCtx, powershell, payload).CombinedOutput()
-	if toastCtx.Err() != nil {
-		return fmt.Errorf("show warning toast: %w", toastCtx.Err())
+	err = show(toastCtx, "GoScreenTime.SessionHelper", payload)
+	if ctxErr := toastCtx.Err(); ctxErr != nil {
+		return fmt.Errorf("show warning toast: %w", ctxErr)
 	}
 	if err != nil {
-		return fmt.Errorf("show warning toast: %w: %s", err, bytes.TrimSpace(output))
+		return fmt.Errorf("show warning toast: %w", err)
 	}
 	return nil
 }

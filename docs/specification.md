@@ -292,12 +292,14 @@ To inspect the persisted decision in the same local day, stop the registered ser
 
 ### Windows warning and close smoke test
 
-Use the registered `GoScreenTime` service and run the current helper under the test account. In that account, set up the [toast shortcut](#register-the-toast-shortcut) before testing visible notifications. Windows PowerShell 5.1 is required for toast delivery.
+Use the registered `GoScreenTime` service and run the current helper under the test account. Set up the [toast shortcut](#register-the-toast-shortcut) before testing visible notifications. The helper delivers warnings through Windows Runtime in the interactive session.
 
 1. Configure a disposable desktop application with a one-minute app limit and all-day windows. Use a fresh app ID or a fresh test database, leave time in the shared daily budget, and omit the optional break rule. Restart the service after editing the profile.
 2. Connect the helper to the registered service and keep the test app in the foreground. Expect a Windows toast with the executable name and remaining time. If the banner is absent, check the notification center with `Win+N` and look for `advance warning notification` in the helper output.
 3. Keep the app in the foreground until the limit is reached. Expect the app to close normally or show its usual save prompt in response to `WM_CLOSE`.
-4. Launch the same app again and bring it to the foreground. Expect another close request while the limit remains exhausted. The helper enforces the limit on the observed foreground window. Launch-time prevention remains planned.
+4. Try to launch the same app again. With broker enforcement enabled, expect Windows to block the new launch after the broker removes the app's exception. Without broker enforcement, expect another close request when the app returns to the foreground.
+
+The Windows 11 VM test with `Exe: Enabled` and PowerShell blocked displayed two toasts at the 60-second and 30-second warning thresholds. At the one-minute foreground limit, the app closed and Windows prevented a new launch.
 
 #### Register the toast shortcut
 
@@ -380,11 +382,9 @@ $shortcut.Save()
 Get-StartApps | Where-Object AppID -eq $appId
 ```
 
-If Windows has just created the shortcut, repeat `Get-StartApps` after a short delay. For a service with a custom observation pipe, use that pipe in `$shortcut.Arguments`.
+If Windows has just created the shortcut, repeat `Get-StartApps` after a short delay. For a service with a custom observation pipe, use that pipe in `$shortcut.Arguments`. An administrator can also register the shortcut in the shared Start menu by using `GetFolderPath('CommonPrograms')` and pointing `$exe` to the installed helper. Verify the app ID from the child account before enabling enforcement.
 
-To check notification delivery independently of usage tracking, send a sample toast from the same Windows PowerShell 5.1 session. Look for the banner or the entry in `Win+N`.
-
-The session helper currently starts Windows PowerShell to display a warning toast. When the child's executable policy blocks PowerShell, the warning and the delivery error appear in the helper console.
+While PowerShell is available in the test account, you can check the shortcut registration independently of the helper by sending a sample toast from Windows PowerShell 5.1. Look for the banner or the entry in `Win+N`.
 
 ```powershell
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime] | Out-Null

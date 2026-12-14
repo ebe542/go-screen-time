@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -234,7 +235,9 @@ func TestServeUpdatesLaunchPolicyWithoutForegroundObservations(t *testing.T) {
 			t.Errorf("service stopped with %v, want context cancellation", err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("service did not stop after cancellation")
+		stack := make([]byte, 64<<10)
+		n := runtime.Stack(stack, true)
+		t.Fatalf("service did not stop after cancellation\n%s", stack[:n])
 	}
 }
 
