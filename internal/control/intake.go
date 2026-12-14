@@ -94,3 +94,11 @@ func (i *ObservationIntake) AcceptWithWarning(
 ) (Decision, error) {
 	return i.router.AcceptWithWarning(connectionID, observation)
 }
+
+// MonitoredChildSID returns the account confirmed by the active helper.
+func (i *ObservationIntake) MonitoredChildSID() string {
+	if !i.router.confirmed {
+		return ""
+	}
+	return i.router.active.SID
+}

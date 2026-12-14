@@ -135,6 +135,29 @@ func serveWithLaunchPolicy(
 	}
 
 	registered := make(map[uint64]bool)
+	queueLaunchPolicy := func(at time.Time) {
+		data, err := updater.buildPolicy(at)
+		if err != nil {
+			if report != nil {
+				report(Report{Err: err})
+			}
+			return
+		}
+
+		// Keep only the newest policy waiting behind an in-flight import.
+		select {
+		case <-pendingPolicy:
+		default:
+		}
+		pendingPolicy <- bytes.Clone(data)
+	}
+
+	refreshAfterMonitoringChange := func(previousSID string, at time.Time) {
+		if updater != nil && updater.followsMonitoring &&
+			intake.MonitoredChildSID() != previousSID {
+			queueLaunchPolicy(at)
+		}
+	}
 	for {
 		select {
 		case <-runCtx.Done():
@@ -154,6 +177,7 @@ func serveWithLaunchPolicy(
 				event.reply <- pipeReply{accepted: accepted}
 				continue
 			}
+			previousSID := intake.MonitoredChildSID()
 			sessionID, err := activeSession()
 			if err != nil {
 				return fmt.Errorf("read active console session: %w", err)
@@ -167,6 +191,7 @@ func serveWithLaunchPolicy(
 					return fmt.Errorf("disconnect observation helper: %w", err)
 				}
 				delete(registered, event.connectionID)
+				refreshAfterMonitoringChange(previousSID, at)
 
 				result := Report{ConnectionID: event.connectionID, Disconnected: true}
 				if !errors.Is(event.err, io.EOF) {
@@ -196,6 +221,8 @@ func serveWithLaunchPolicy(
 			if err != nil {
 				return fmt.Errorf("process foreground observation: %w", err)
 			}
+			refreshAfterMonitoringChange(previousSID, at)
+
 			event.reply <- pipeReply{decision: decision}
 			if report != nil {
 				report(Report{
@@ -213,20 +240,20 @@ func serveWithLaunchPolicy(
 				ticks = nil
 				continue
 			}
-			data, err := updater.buildPolicy(now())
-			if err != nil {
-				if report != nil {
-					report(Report{Err: err})
+			at := now()
+			if updater.followsMonitoring {
+				sessionID, err := activeSession()
+				if err != nil {
+					if report != nil {
+						report(Report{Err: fmt.Errorf("read active console session: %w", err)})
+					}
+					sessionID = ""
 				}
-				continue
+				if err := intake.SetActiveSession(sessionID, at); err != nil {
+					return fmt.Errorf("select active console session: %w", err)
+				}
 			}
-
-			// Keep only the newest policy waiting behind an in-flight import.
-			select {
-			case <-pendingPolicy:
-			default:
-			}
-			pendingPolicy <- bytes.Clone(data)
+			queueLaunchPolicy(at)
 		}
 	}
 }

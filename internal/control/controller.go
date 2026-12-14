@@ -147,3 +147,19 @@ func (c *Controller) BuildLaunchGrants(at time.Time) (map[string][]string, error
 		},
 	)
 }
+
+// BuildMonitoredLaunchGrants limits timed grants to the monitored child.
+func (c *Controller) BuildMonitoredLaunchGrants(
+	at time.Time,
+	monitoredChildSID string,
+) (map[string][]string, error) {
+	return managedapps.BuildMonitoredLaunchGrants(
+		c.activeRules.Registry(),
+		c.store,
+		at,
+		func(childID string) time.Time {
+			return c.tracker.BreakState(childID).StartedAt
+		},
+		monitoredChildSID,
+	)
+}

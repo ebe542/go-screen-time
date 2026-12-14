@@ -411,7 +411,11 @@ The broker checks the local and effective AppLocker policies against its journal
 
 The registered broker's executable enforcement was verified in a Windows 11 VM. With the VM's Windows baseline in place, the managed child could sign in and out and launch `winver.exe` while it was granted. An empty grant list removed that exception and Windows blocked the next launch for the child. An unmanaged administrator could still sign in, launch `winver.exe`, and sign out.
 
-Start the registered observation service with `-enable-launch-broker` to publish launch grants through the broker pipe. Use matching child SIDs and enroll the observation profile's app IDs in the broker configuration. The service queues the initial grant list at startup and recalculates it every five seconds. A failed transfer is retried on a later update. In the Windows 11 VM, the initial grant let the child start `winver.exe`. At the one-minute foreground limit, the session helper closed the window and the broker removed the exception. Windows then blocked a new launch while both services remained running.
+Start the registered observation service with `-enable-launch-broker` to publish launch grants through the broker pipe. Use matching child SIDs and enroll the observation profile's app IDs in the broker configuration. At startup the service queues a list with unrestricted apps only. A confirmed foreground observation from the active console session makes timed apps eligible for launch under their configured rules. When that helper disconnects, the service immediately queues a list that removes its timed grants. The Windows baseline and unrestricted apps remain available. On reconnection, a new observation makes timed apps eligible again using the previously recorded usage.
+
+The service also checks the active console session and recalculates grants every five seconds. A failed transfer is retried on a later update. Windows uses the previously applied policy until the broker completes the next import.
+
+In the Windows 11 VM, `winver.exe` was blocked before the helper connected, allowed after the helper sent an observation, blocked again when the helper was stopped before the limit expired, and allowed after the helper reconnected. A separate time-limit test confirmed that the helper closed the window at the one-minute foreground limit and the broker removed the exception. Windows then blocked a new launch while both services remained running.
 
 ### Broker audit smoke test
 

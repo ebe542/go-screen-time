@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -133,6 +134,103 @@ func TestServeAnswersObservationsDuringInitialAndLaterLaunchGrantSends(t *testin
 		t.Fatal("slow launch policy import did not start")
 	}
 	observe()
+}
+
+func TestServeUpdatesLaunchGrantsWhenHelperConnectsAndDisconnects(t *testing.T) {
+	sid, sessionID := testWindowsIdentity(t)
+	const executable = `C:\Games\Example\game.exe`
+	start := time.Date(2026, time.November, 27, 15, 0, 0, 0, time.UTC)
+
+	registry := testServiceRegistry(t, sid, executable)
+	profile, ok := registry.Profile(sid)
+	if !ok {
+		t.Fatal("test profile is missing")
+	}
+	profile.Apps = append(profile.Apps, managedapps.App{
+		ID: "writer", ExecutablePaths: []string{`C:\School\writer.exe`},
+	})
+	registry, err := registry.WithChildProfile(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "usage.db"), time.UTC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	controller, err := control.NewController(registry, store, 15*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intake := control.NewObservationIntake(controller)
+
+	name := fmt.Sprintf(`\\.\pipe\go-screen-time-helper-grants-%d-%d`, os.Getpid(), time.Now().UnixNano())
+	listener, err := observationpipe.Listen(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	sent := make(chan map[string][]string, 4)
+	updater := newMonitoredLaunchGrantUpdater(intake, controller.BuildMonitoredLaunchGrants,
+		func(_ context.Context, grants map[string][]string) error {
+			sent <- grants
+			return nil
+		})
+	done := make(chan error, 1)
+	go func() {
+		done <- serveWithLaunchPolicy(ctx, listener, intake,
+			func() (string, error) { return sessionID, nil },
+			func() time.Time { return start },
+			nil, nil, updater, nil)
+	}()
+	defer func() {
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("service stopped with %v, want context cancellation", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("service did not stop after cancellation")
+		}
+	}()
+
+	assertGrants := func(want ...string) {
+		t.Helper()
+		stepCtx, stop := context.WithTimeout(ctx, 2*time.Second)
+		defer stop()
+		select {
+		case grants := <-sent:
+			if len(grants) != 1 || !slices.Equal(grants[sid], want) {
+				t.Fatalf("sent grants = %#v, want %q for %s", grants, want, sid)
+			}
+		case <-stepCtx.Done():
+			t.Fatalf("did not send %q without a policy tick: %v", want, stepCtx.Err())
+		}
+	}
+
+	assertGrants("writer")
+	sender, err := observationpipe.Dial(ctx, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sender.Close()
+	if err := sender.Send(ctx, tracking.Observation{
+		SessionID: sessionID, SID: sid, ExecutablePath: executable, State: tracking.ObservationForeground,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	decision, err := sender.ReadDecision(ctx)
+	if err != nil || decision.Access != managedapps.AccessAllowed {
+		t.Fatalf("foreground reply = %+v, error = %v, want allowed", decision, err)
+	}
+	assertGrants("game", "writer")
+	if err := sender.Close(); err != nil {
+		t.Fatal(err)
+	}
+	assertGrants("writer")
 }
 
 func TestServeUpdatesLaunchPolicyWithoutForegroundObservations(t *testing.T) {

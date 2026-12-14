@@ -6,13 +6,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"time"
+
+	"github.com/ebe542/go-screen-time/internal/control"
 )
 
 type launchPolicyUpdater struct {
-	build      func(time.Time) ([]byte, error)
-	apply      func(context.Context, []byte) error
-	lastHash   [sha256.Size]byte
-	hasApplied bool
+	build             func(time.Time) ([]byte, error)
+	apply             func(context.Context, []byte) error
+	lastHash          [sha256.Size]byte
+	hasApplied        bool
+	followsMonitoring bool
 }
 
 func newLaunchPolicyUpdater(
@@ -42,6 +45,18 @@ func newLaunchGrantUpdater(
 			return send(ctx, grants)
 		},
 	)
+}
+
+func newMonitoredLaunchGrantUpdater(
+	intake *control.ObservationIntake,
+	build func(time.Time, string) (map[string][]string, error),
+	send func(context.Context, map[string][]string) error,
+) *launchPolicyUpdater {
+	updater := newLaunchGrantUpdater(func(at time.Time) (map[string][]string, error) {
+		return build(at, intake.MonitoredChildSID())
+	}, send)
+	updater.followsMonitoring = true
+	return updater
 }
 
 // Update builds and applies the policy synchronously during startup.

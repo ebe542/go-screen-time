@@ -107,3 +107,61 @@ func TestControllerLaunchPolicyTracksBudgetAndBonus(t *testing.T) {
 	assertLaunchPolicy(exhaustedAt, true)
 	assertLaunchGrants(exhaustedAt, []string{"game-a", "game-b", "writer"})
 }
+
+func TestMonitoredLaunchGrantsFollowActiveHelper(t *testing.T) {
+	store := openControllerStore(t, filepath.Join(t.TempDir(), "usage.db"))
+	t.Cleanup(func() { _ = store.Close() })
+	controller, err := NewController(testControllerConfig(t), store, 15*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intake := NewObservationIntake(controller)
+	first := ObservationConnection{ID: 1, SessionID: "12", SID: childSID}
+	background := ObservationConnection{ID: 2, SessionID: "13", SID: childSID}
+	reconnected := ObservationConnection{ID: 3, SessionID: "12", SID: childSID}
+	if err := intake.SetActiveSession(first.SessionID, start); err != nil {
+		t.Fatal(err)
+	}
+
+	unrestricted := []string{"writer"}
+	all := []string{"game-a", "game-b", "writer"}
+	assertGrants := func(second int, want []string) {
+		t.Helper()
+		at := start.Add(time.Duration(second) * time.Second)
+		grants, err := controller.BuildMonitoredLaunchGrants(at, intake.MonitoredChildSID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := slices.Clone(grants[childSID])
+		slices.Sort(got)
+		if len(grants) != 1 || !slices.Equal(got, want) {
+			t.Errorf("grants at +%ds = %v, want %v", second, grants, want)
+		}
+	}
+
+	assertGrants(0, unrestricted)
+	if err := intake.Connect(background, start); err != nil {
+		t.Fatal(err)
+	}
+	assertIntakeDecision(t, intake, background, 1, "")
+	assertGrants(1, unrestricted)
+
+	if err := intake.Connect(first, start.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	assertGrants(2, unrestricted)
+	assertIntakeDecision(t, intake, first, 3, managedapps.AccessAllowed)
+	assertGrants(3, all)
+
+	if err := intake.Disconnect(first.ID, start.Add(4*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	assertGrants(4, unrestricted)
+
+	if err := intake.Connect(reconnected, start.Add(5*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	assertGrants(5, unrestricted)
+	assertIntakeDecision(t, intake, reconnected, 6, managedapps.AccessAllowed)
+	assertGrants(6, all)
+}

@@ -260,6 +260,33 @@ func BuildAvailableLaunchGrants(
 	at time.Time,
 	breakStartedAt func(string) time.Time,
 ) (map[string][]string, error) {
+	return buildAvailableLaunchGrants(registry, store, at, breakStartedAt,
+		func(string, App) bool { return true },
+	)
+}
+
+// BuildMonitoredLaunchGrants limits timed grants to the monitored child.
+func BuildMonitoredLaunchGrants(
+	registry *Registry,
+	store AccessStore,
+	at time.Time,
+	breakStartedAt func(string) time.Time,
+	monitoredChildSID string,
+) (map[string][]string, error) {
+	return buildAvailableLaunchGrants(registry, store, at, breakStartedAt,
+		func(sid string, app App) bool {
+			return app.Policy == nil || sid == monitoredChildSID
+		},
+	)
+}
+
+func buildAvailableLaunchGrants(
+	registry *Registry,
+	store AccessStore,
+	at time.Time,
+	breakStartedAt func(string) time.Time,
+	include func(string, App) bool,
+) (map[string][]string, error) {
 	if registry == nil || len(registry.profiles) == 0 {
 		return nil, errors.New("launch policy requires at least one child profile")
 	}
@@ -268,7 +295,7 @@ func BuildAvailableLaunchGrants(
 	for sid, profile := range registry.profiles {
 		appIDs := make([]string, 0, len(profile.Apps))
 		for _, app := range profile.Apps {
-			if len(app.ExecutablePaths) == 0 {
+			if len(app.ExecutablePaths) == 0 || !include(sid, app) {
 				continue
 			}
 			allowed, err := registry.launchAppAllowed(store, sid, app, at, breakStartedAt(sid))

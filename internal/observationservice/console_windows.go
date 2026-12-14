@@ -147,11 +147,14 @@ func runWithParentPipe(
 		defer parentListener.Close()
 	}
 
+	intake := control.NewObservationIntake(controller)
 	var updater *launchPolicyUpdater
 	var ticks <-chan time.Time
+
 	if launch != nil && launch.brokerPipe != "" {
-		updater = newLaunchGrantUpdater(
-			controller.BuildLaunchGrants,
+		updater = newMonitoredLaunchGrantUpdater(
+			intake,
+			controller.BuildMonitoredLaunchGrants,
 			func(ctx context.Context, grants map[string][]string) error {
 				dialCtx, cancelDial := context.WithTimeout(ctx, 5*time.Second)
 				sender, err := observationpipe.Dial(dialCtx, launch.brokerPipe)
@@ -217,7 +220,6 @@ func runWithParentPipe(
 	if ready != nil {
 		ready()
 	}
-	intake := control.NewObservationIntake(controller)
 	if parentListener == nil {
 		return serveWithLaunchPolicy(ctx, listener, intake, activeConsoleSession, time.Now, report, redeem, updater, ticks)
 	}

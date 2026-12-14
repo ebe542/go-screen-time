@@ -25,6 +25,7 @@ type ObservationProcessor interface {
 type ObservationRouter struct {
 	processor ObservationProcessor
 	active    ObservationConnection
+	confirmed bool
 }
 
 // NewObservationRouter creates a router with no active connection.
@@ -55,6 +56,7 @@ func (r *ObservationRouter) Activate(connection ObservationConnection, at time.T
 	}
 
 	r.active = connection
+	r.confirmed = false
 	return nil
 }
 
@@ -79,7 +81,9 @@ func (r *ObservationRouter) AcceptWithWarning(
 		return Decision{}, errors.New("observation identity does not match the active connection")
 	}
 
-	return r.processor.ProcessWithWarning(observation)
+	decision, err := r.processor.ProcessWithWarning(observation)
+	r.confirmed = err == nil && observation.State == tracking.ObservationForeground
+	return decision, err
 }
 
 // Disconnect reports an observation gap for the active connection.
@@ -99,6 +103,7 @@ func (r *ObservationRouter) clearActive(at time.Time, state tracking.Observation
 	}
 
 	r.active = ObservationConnection{}
+	r.confirmed = false
 	return nil
 }
 
