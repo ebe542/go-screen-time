@@ -31,6 +31,10 @@ func main() {
 	brokerJournal := flag.String("launch-broker-journal", "", "absolute path to the launch policy journal")
 	probeRevoke := flag.Bool("launch-probe-revoke", false, "send an empty grant list in the launch grants smoke test")
 	enableLaunchBroker := flag.Bool("enable-launch-broker", false, "publish launch grants from the registered observation service")
+	enableHelperLossClose := flag.Bool(
+		"enable-helper-loss-close", false,
+		"request closure of timed apps when the session helper remains unavailable",
+	)
 	flag.Parse()
 
 	isService, err := svc.IsWindowsService()
@@ -41,6 +45,10 @@ func main() {
 	if *enableLaunchBroker &&
 		(!isService || *brokerConfig != "" || *probeService != "" || *probeClient || *launchBaseline != "") {
 		log.Fatal("-enable-launch-broker requires the regular registered observation service")
+	}
+
+	if *enableHelperLossClose && !*enableLaunchBroker {
+		log.Fatal("-enable-helper-loss-close requires -enable-launch-broker")
 	}
 
 	if *probeGrantChild != "" && (*probeService != "client" || *probeClient || *brokerConfig != "") {
@@ -66,9 +74,15 @@ func main() {
 		handler := serviceHandler{
 			run: func(ctx context.Context, ready func()) error {
 				return runLaunchPolicyBroker(ctx, *brokerConfig, ready,
-					func(ctx context.Context, ready func(), build func(map[string][]string) ([]byte, error)) error {
-						return serveLaunchBrokerImports(ctx, ready, *brokerJournal, build)
+					func(
+						ctx context.Context,
+						ready func(),
+						build func(map[string][]string) ([]byte, error),
+						closeApps func(context.Context, observationpipe.HelperLossCloseRequest) error,
+					) error {
+						return serveLaunchBrokerImports(ctx, ready, *brokerJournal, build, closeApps)
 					},
+					startWindowsHelperLossClose,
 				)
 			},
 		}
@@ -129,7 +143,7 @@ func main() {
 				}
 				if *enableLaunchBroker {
 					return observationservice.RunWithLaunchBroker(
-						ctx, *configPath, *dbPath, *pipeName, launchPolicyProbePipe,
+						ctx, *configPath, *dbPath, *pipeName, launchPolicyProbePipe, *enableHelperLossClose,
 						time.Local, logReport, ready,
 					)
 				}

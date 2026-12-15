@@ -417,6 +417,14 @@ The service also checks the active console session and recalculates grants every
 
 In the Windows 11 VM, `winver.exe` was blocked before the helper connected, allowed after the helper sent an observation, blocked again when the helper was stopped before the limit expired, and allowed after the helper reconnected. A separate time-limit test confirmed that the helper closed the window at the one-minute foreground limit and the broker removed the exception. Windows then blocked a new launch while both services remained running.
 
+#### Close running apps after helper loss
+
+Set `close_helper_path` in the broker configuration to the absolute path of the administrator-installed SessionHelper executable. Include that path in the Windows baseline. Start the registered observation service with both `-enable-launch-broker` and `-enable-helper-loss-close`.
+
+When an active helper disconnects, the observation service starts a five-second recovery timer alongside the launch-grant update. A replacement helper cancels the pending close request after a confirmed observation in the same child account and session. If the timer expires, the observation service sends the child's timed app IDs to the broker. The broker resolves the registered paths, verifies the session token, and starts the one-shot close command under the child's account. The command rechecks each window's process identity before posting `WM_CLOSE`. Applications retain their usual handling of close requests, including save dialogs.
+
+For the VM smoke test, use a fresh database and a five-minute limit for `winver.exe`. Start the monitoring helper as the child, open `winver.exe`, and stop the helper while the dialog is still open. Keep both services running. In the verified run the dialog closed about seven seconds after the helper stopped, and Windows blocked a new launch. The five-second timer controls dispatch of the request. Broker processing, process startup, and the application's response determine when the window closes.
+
 ### Broker audit smoke test
 
 Use an isolated Windows 11 VM with a standard local account named `child`, a Hyper-V checkpoint, and empty local and effective AppLocker policies. Run the setup in an elevated PowerShell session inside the VM or through an elevated PowerShell Direct session. Use fresh test service registrations and administrator-controlled file locations. The minimal baseline below is for audit testing only.

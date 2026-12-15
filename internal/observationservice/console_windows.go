@@ -21,10 +21,11 @@ import (
 const maximumObservationGap = 15 * time.Second
 
 type launchControlOptions struct {
-	baseline   []string
-	backend    launchPolicyBackend
-	interval   time.Duration
-	brokerPipe string
+	baseline          []string
+	backend           launchPolicyBackend
+	interval          time.Duration
+	brokerPipe        string
+	closeOnHelperLoss bool
 }
 
 // RunWithReadiness starts the configured pipes and reports when they are open.
@@ -43,13 +44,18 @@ func RunWithReadiness(
 func RunWithLaunchBroker(
 	ctx context.Context,
 	configPath, dbPath, pipeName, brokerPipe string,
+	closeOnHelperLoss bool,
 	location *time.Location,
 	report func(Report),
 	ready func(),
 ) error {
 	return runWithParentPipe(
 		ctx, configPath, dbPath, pipeName, pipeName+"-parent", location, report, ready,
-		&launchControlOptions{brokerPipe: brokerPipe, interval: 5 * time.Second},
+		&launchControlOptions{
+			brokerPipe:        brokerPipe,
+			interval:          5 * time.Second,
+			closeOnHelperLoss: closeOnHelperLoss,
+		},
 	)
 }
 
@@ -220,8 +226,36 @@ func runWithParentPipe(
 	if ready != nil {
 		ready()
 	}
+	var requestClose func(context.Context, control.ObservationConnection) error
+	if launch != nil && launch.brokerPipe != "" && launch.closeOnHelperLoss {
+		requestClose = func(ctx context.Context, lost control.ObservationConnection) error {
+			return sendHelperLossCloseRequest(ctx, activeRules.Registry(), lost,
+				func(ctx context.Context, request observationpipe.HelperLossCloseRequest) error {
+					dialCtx, cancelDial := context.WithTimeout(ctx, 5*time.Second)
+					sender, err := observationpipe.Dial(dialCtx, launch.brokerPipe)
+					cancelDial()
+					if err != nil {
+						return fmt.Errorf("connect to launch policy broker: %w", err)
+					}
+					defer sender.Close()
+
+					requestCtx, cancelRequest := context.WithTimeout(ctx, 2*time.Minute+15*time.Second)
+					defer cancelRequest()
+					return sender.SendHelperLossClose(requestCtx, request)
+				},
+			)
+		}
+	}
+
+	serveObservations := func(ctx context.Context) error {
+		return serveWithLaunchPolicyAndHelperLoss(
+			ctx, listener, intake, activeConsoleSession, time.Now,
+			report, redeem, updater, ticks, requestClose, nil,
+		)
+	}
+
 	if parentListener == nil {
-		return serveWithLaunchPolicy(ctx, listener, intake, activeConsoleSession, time.Now, report, redeem, updater, ticks)
+		return serveObservations(ctx)
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
@@ -229,7 +263,7 @@ func runWithParentPipe(
 
 	done := make(chan error, 2)
 	go func() {
-		done <- serveWithLaunchPolicy(runCtx, listener, intake, activeConsoleSession, time.Now, report, redeem, updater, ticks)
+		done <- serveObservations(runCtx)
 	}()
 	reports := control.NewParentUsageReports(location, store.DailyUsage, store.WeeklyUsage).
 		WithChildProfiles(func(sid string) (managedapps.ChildProfile, bool) {

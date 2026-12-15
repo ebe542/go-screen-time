@@ -65,6 +65,7 @@ func serveLaunchBrokerImports(
 	ready func(),
 	journalPath string,
 	buildCandidate func(map[string][]string) ([]byte, error),
+	closeApps func(context.Context, observationpipe.HelperLossCloseRequest) error,
 ) error {
 	startupCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	apply, err := observationservice.NewWindowsLaunchPolicyGrantHandler(startupCtx, journalPath, buildCandidate)
@@ -74,7 +75,7 @@ func serveLaunchBrokerImports(
 	}
 
 	return serveLaunchBrokerPipe(ready, func(listener *observationpipe.Listener, sid *windows.SID) error {
-		return observationpipe.ServeLaunchPolicyImports(ctx, listener, sid, apply, logLaunchBrokerError)
+		return observationpipe.ServeLaunchPolicyImports(ctx, listener, sid, apply, closeApps, logLaunchBrokerError)
 	})
 }
 

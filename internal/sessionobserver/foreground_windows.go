@@ -3,6 +3,7 @@ package sessionobserver
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"strconv"
 	"unsafe"
 
@@ -13,6 +14,16 @@ var (
 	user32                   = windows.NewLazySystemDLL("user32.dll")
 	getForegroundWindow      = user32.NewProc("GetForegroundWindow")
 	getWindowThreadProcessID = user32.NewProc("GetWindowThreadProcessId")
+	enumWindows              = user32.NewProc("EnumWindows")
+	isWindowVisible          = user32.NewProc("IsWindowVisible")
+
+	collectVisibleWindows = windows.NewCallback(func(handle uintptr, handles *[]uintptr) uintptr {
+		visible, _, _ := isWindowVisible.Call(handle)
+		if visible != 0 {
+			*handles = append(*handles, handle)
+		}
+		return 1
+	})
 )
 
 // WindowsForegroundSource reads the foreground process in the current desktop.
@@ -99,4 +110,52 @@ func foregroundProcessForPID(pid uint32) (ForegroundProcess, error) {
 		ExecutablePath: windows.UTF16ToString(buffer[:size]),
 		Target:         target,
 	}, nil
+}
+
+// InspectWindowProcess returns the process identity for a window.
+// A zero result indicates that the window disappeared or has no stable owner.
+func InspectWindowProcess(handle uintptr) (ForegroundProcess, error) {
+	if handle == 0 {
+		return ForegroundProcess{}, nil
+	}
+
+	var pid uint32
+	thread, _, _ := getWindowThreadProcessID.Call(handle, uintptr(unsafe.Pointer(&pid)))
+	if thread == 0 || pid == 0 {
+		return ForegroundProcess{}, nil
+	}
+
+	process, err := foregroundProcessForPID(pid)
+	if !WindowStillBelongsToProcess(WindowTarget{Handle: handle, PID: pid}) {
+		return ForegroundProcess{}, nil
+	}
+	if err != nil {
+		return ForegroundProcess{}, err
+	}
+	if process.Target.ProcessCreatedAt == 0 {
+		return ForegroundProcess{}, nil
+	}
+
+	process.Target.Handle = handle
+	return process, nil
+}
+
+// ListVisibleWindowProcesses lists visible top-level windows with a stable owner.
+func ListVisibleWindowProcesses() ([]ForegroundProcess, error) {
+	var handles []uintptr
+	ok, _, err := enumWindows.Call(collectVisibleWindows, uintptr(unsafe.Pointer(&handles)))
+	runtime.KeepAlive(&handles)
+	if ok == 0 {
+		return nil, fmt.Errorf("enumerate visible windows: %w", err)
+	}
+
+	processes := make([]ForegroundProcess, 0, len(handles))
+	for _, handle := range handles {
+		process, err := InspectWindowProcess(handle)
+		if err != nil || process.Target.Handle == 0 {
+			continue
+		}
+		processes = append(processes, process)
+	}
+	return processes, nil
 }

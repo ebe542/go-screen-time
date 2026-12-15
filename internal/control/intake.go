@@ -102,3 +102,11 @@ func (i *ObservationIntake) MonitoredChildSID() string {
 	}
 	return i.router.active.SID
 }
+
+// MonitoredConnection returns the active helper after a confirmed observation.
+func (i *ObservationIntake) MonitoredConnection() ObservationConnection {
+	if !i.router.confirmed {
+		return ObservationConnection{}
+	}
+	return i.router.active
+}

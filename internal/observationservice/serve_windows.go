@@ -50,6 +50,22 @@ func Serve(
 }
 
 // ServeWithBonusRedemption handles observations and optional bonus requests.
+func serveWithLaunchPolicy(
+	ctx context.Context,
+	listener *observationpipe.Listener,
+	intake *control.ObservationIntake,
+	activeSession func() (string, error),
+	now func() time.Time,
+	report func(Report),
+	redeem func(observationpipe.PeerIdentity, []byte, time.Time) error,
+	updater *launchPolicyUpdater,
+	ticks <-chan time.Time,
+) error {
+	return serveWithLaunchPolicyAndHelperLoss(
+		ctx, listener, intake, activeSession, now, report, redeem, updater, ticks, nil, nil,
+	)
+}
+
 func ServeWithBonusRedemption(
 	ctx context.Context,
 	listener *observationpipe.Listener,
@@ -62,7 +78,7 @@ func ServeWithBonusRedemption(
 	return serveWithLaunchPolicy(ctx, listener, intake, activeSession, now, report, redeem, nil, nil)
 }
 
-func serveWithLaunchPolicy(
+func serveWithLaunchPolicyAndHelperLoss(
 	ctx context.Context,
 	listener *observationpipe.Listener,
 	intake *control.ObservationIntake,
@@ -72,6 +88,8 @@ func serveWithLaunchPolicy(
 	redeem func(observationpipe.PeerIdentity, []byte, time.Time) error,
 	updater *launchPolicyUpdater,
 	ticks <-chan time.Time,
+	requestClose func(context.Context, control.ObservationConnection) error,
+	startCloseTimer func(time.Duration) (<-chan time.Time, func()),
 ) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup
@@ -134,6 +152,43 @@ func serveWithLaunchPolicy(
 		})
 	}
 
+	var closeSchedule helperLossCloseSchedule
+	closeErrors := make(chan error)
+
+	if startCloseTimer == nil {
+		startCloseTimer = func(delay time.Duration) (<-chan time.Time, func()) {
+			timer := time.NewTimer(delay)
+			return timer.C, func() { timer.Stop() }
+		}
+	}
+
+	var closeTimer <-chan time.Time
+	var stopCloseTimer func()
+	var closeDeadline time.Time
+
+	clearCloseTimer := func() {
+		if stopCloseTimer != nil {
+			stopCloseTimer()
+		}
+		closeTimer = nil
+		stopCloseTimer = nil
+		closeDeadline = time.Time{}
+	}
+	defer clearCloseTimer()
+
+	syncCloseTimer := func(at time.Time) {
+		next := closeSchedule.nextDeadline()
+		if next.Equal(closeDeadline) {
+			return
+		}
+
+		clearCloseTimer()
+		if !next.IsZero() {
+			closeDeadline = next
+			closeTimer, stopCloseTimer = startCloseTimer(next.Sub(at))
+		}
+	}
+
 	registered := make(map[uint64]bool)
 	queueLaunchPolicy := func(at time.Time) {
 		data, err := updater.buildPolicy(at)
@@ -177,7 +232,7 @@ func serveWithLaunchPolicy(
 				event.reply <- pipeReply{accepted: accepted}
 				continue
 			}
-			previousSID := intake.MonitoredChildSID()
+			previous := intake.MonitoredConnection()
 			sessionID, err := activeSession()
 			if err != nil {
 				return fmt.Errorf("read active console session: %w", err)
@@ -191,7 +246,11 @@ func serveWithLaunchPolicy(
 					return fmt.Errorf("disconnect observation helper: %w", err)
 				}
 				delete(registered, event.connectionID)
-				refreshAfterMonitoringChange(previousSID, at)
+				if requestClose != nil && previous.ID == event.connectionID {
+					closeSchedule.schedule(previous, at)
+					syncCloseTimer(at)
+				}
+				refreshAfterMonitoringChange(previous.SID, at)
 
 				result := Report{ConnectionID: event.connectionID, Disconnected: true}
 				if !errors.Is(event.err, io.EOF) {
@@ -221,8 +280,12 @@ func serveWithLaunchPolicy(
 			if err != nil {
 				return fmt.Errorf("process foreground observation: %w", err)
 			}
-			refreshAfterMonitoringChange(previousSID, at)
+			refreshAfterMonitoringChange(previous.SID, at)
 
+			if current := intake.MonitoredConnection(); current.ID == event.connectionID {
+				closeSchedule.confirmRecovery(current)
+				syncCloseTimer(at)
+			}
 			event.reply <- pipeReply{decision: decision}
 			if report != nil {
 				report(Report{
@@ -254,6 +317,24 @@ func serveWithLaunchPolicy(
 				}
 			}
 			queueLaunchPolicy(at)
+		case err := <-closeErrors:
+			if report != nil {
+				report(Report{Err: err})
+			}
+		case <-closeTimer:
+			clearCloseTimer()
+			at := now()
+			for _, lost := range closeSchedule.takeDue(at) {
+				workers.Go(func() {
+					if err := requestClose(runCtx, lost); err != nil {
+						select {
+						case closeErrors <- fmt.Errorf("close timed apps after helper loss: %w", err):
+						case <-runCtx.Done():
+						}
+					}
+				})
+			}
+			syncCloseTimer(at)
 		}
 	}
 }

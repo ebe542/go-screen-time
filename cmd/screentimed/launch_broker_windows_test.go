@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ebe542/go-screen-time/internal/observationpipe"
 )
 
 func TestRunLaunchPolicyBrokerLoadsConfigBeforeServing(t *testing.T) {
@@ -48,7 +50,8 @@ func TestRunLaunchPolicyBrokerLoadsConfigBeforeServing(t *testing.T) {
 			served, ready := false, false
 			err := runLaunchPolicyBroker(context.Background(), configPath, func() {
 				ready = true
-			}, func(_ context.Context, signalReady func(), build func(map[string][]string) ([]byte, error)) error {
+			}, func(_ context.Context, signalReady func(), build func(map[string][]string) ([]byte, error),
+				_ func(context.Context, observationpipe.HelperLossCloseRequest) error) error {
 				served = true
 				if ready {
 					t.Error("broker reported ready before entering the listener")
@@ -82,7 +85,7 @@ func TestRunLaunchPolicyBrokerLoadsConfigBeforeServing(t *testing.T) {
 				}
 				signalReady()
 				return serveErr
-			})
+			}, nil)
 			if tt.wantExeMode != "" {
 				if !served || !ready || !errors.Is(err, serveErr) {
 					t.Fatalf("served = %t, ready = %t, error = %v, want the listener to signal readiness and return its error", served, ready, err)

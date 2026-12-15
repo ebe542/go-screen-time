@@ -25,6 +25,19 @@ func main() {
 func run() error {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case "close-after-helper-loss":
+			return runHelperLossCloseCommand(
+				os.Args[2:],
+				sessionobserver.CurrentWindowsSessionIdentity,
+				sessionobserver.ListVisibleWindowProcesses,
+				func(window sessionobserver.ForegroundProcess) error {
+					return requestHelperLossWindowClose(
+						window,
+						sessionobserver.InspectWindowProcess,
+						sessionobserver.RequestWindowClose,
+					)
+				},
+			)
 		case "redeem-bonus", "redeem-bonus-dialog":
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 			defer stop()

@@ -14,6 +14,58 @@ import (
 
 var _ ForegroundSource = WindowsForegroundSource{}
 
+func TestListVisibleWindowProcessesFindsCurrentProcessWindow(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	const wsVisiblePopup = 0x90000000
+	class, err := windows.UTF16PtrFromString("STATIC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle, _, callErr := createWindow.Call(0, uintptr(unsafe.Pointer(class)), 0, wsVisiblePopup,
+		0, 0, 100, 100, 0, 0, 0, 0)
+	if handle == 0 {
+		t.Fatalf("create visible test window: %v", callErr)
+	}
+	defer func() {
+		if handle != 0 {
+			destroyWindow.Call(handle)
+		}
+	}()
+	window, err := InspectWindowProcess(handle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := foregroundProcessForPID(uint32(os.Getpid()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want.Target.Handle = handle
+	if window != want {
+		t.Fatalf("window process = %+v, want %+v", window, want)
+	}
+
+	all, err := ListVisibleWindowProcesses()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, current := range all {
+		if current == want {
+			if result, _, callErr := destroyWindow.Call(handle); result == 0 {
+				t.Fatalf("destroy test window: %v", callErr)
+			}
+			handle = 0
+			gone, err := InspectWindowProcess(want.Target.Handle)
+			if err != nil || gone != (ForegroundProcess{}) {
+				t.Errorf("destroyed window = %+v, error = %v, want no target", gone, err)
+			}
+			return
+		}
+	}
+	t.Errorf("visible window %d did not appear in enumeration", handle)
+}
+
 func TestInspectWindowForCloseDetectsOwnedModalDialog(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()

@@ -173,6 +173,15 @@ func TestServeUpdatesLaunchGrantsWhenHelperConnectsAndDisconnects(t *testing.T) 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	sent := make(chan map[string][]string, 4)
+	closeRequests := make(chan control.ObservationConnection, 1)
+	type testCloseTimer struct {
+		delay   time.Duration
+		fired   chan time.Time
+		stopped chan struct{}
+	}
+	timers := make(chan testCloseTimer, 4)
+	var clock atomic.Int64
+	clock.Store(start.UnixNano())
 	updater := newMonitoredLaunchGrantUpdater(intake, controller.BuildMonitoredLaunchGrants,
 		func(_ context.Context, grants map[string][]string) error {
 			sent <- grants
@@ -180,10 +189,23 @@ func TestServeUpdatesLaunchGrantsWhenHelperConnectsAndDisconnects(t *testing.T) 
 		})
 	done := make(chan error, 1)
 	go func() {
-		done <- serveWithLaunchPolicy(ctx, listener, intake,
+		done <- serveWithLaunchPolicyAndHelperLoss(ctx, listener, intake,
 			func() (string, error) { return sessionID, nil },
-			func() time.Time { return start },
-			nil, nil, updater, nil)
+			func() time.Time { return time.Unix(0, clock.Load()).UTC() },
+			nil, nil, updater, nil,
+			func(ctx context.Context, lost control.ObservationConnection) error {
+				select {
+				case closeRequests <- lost:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				<-ctx.Done()
+				return ctx.Err()
+			}, func(delay time.Duration) (<-chan time.Time, func()) {
+				timer := testCloseTimer{delay: delay, fired: make(chan time.Time, 1), stopped: make(chan struct{})}
+				timers <- timer
+				return timer.fired, func() { close(timer.stopped) }
+			})
 	}()
 	defer func() {
 		cancel()
@@ -231,6 +253,75 @@ func TestServeUpdatesLaunchGrantsWhenHelperConnectsAndDisconnects(t *testing.T) 
 		t.Fatal(err)
 	}
 	assertGrants("writer")
+
+	waitForCloseTimer := func() testCloseTimer {
+		t.Helper()
+		select {
+		case timer := <-timers:
+			if timer.delay != 5*time.Second {
+				t.Errorf("close timer delay = %v, want 5s", timer.delay)
+			}
+			return timer
+		case <-ctx.Done():
+			t.Fatal("service did not start a helper-loss timer")
+			return testCloseTimer{}
+		}
+	}
+	firstTimer := waitForCloseTimer()
+	deadline := start.Add(5 * time.Second)
+	clock.Store(deadline.UnixNano())
+	firstTimer.fired <- deadline
+	select {
+	case lost := <-closeRequests:
+		if lost.ID == 0 || lost.SID != sid || lost.SessionID != sessionID {
+			t.Errorf("close request = %+v, want the disconnected child session", lost)
+		}
+	case <-ctx.Done():
+		t.Fatal("service did not dispatch the due close request")
+	}
+
+	replacement, err := observationpipe.Dial(ctx, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replacement.Close()
+	exchangeCtx, stop := context.WithTimeout(ctx, 2*time.Second)
+	defer stop()
+	if err := replacement.Send(exchangeCtx, tracking.Observation{
+		SessionID: sessionID, SID: sid, ExecutablePath: executable, State: tracking.ObservationForeground,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	decision, err = replacement.ReadDecision(exchangeCtx)
+	if err != nil || decision.Access != managedapps.AccessAllowed {
+		t.Fatalf("foreground reply during close = %+v, error = %v, want allowed", decision, err)
+	}
+	assertGrants("game", "writer")
+	if err := replacement.Close(); err != nil {
+		t.Fatal(err)
+	}
+	assertGrants("writer")
+	secondTimer := waitForCloseTimer()
+
+	recovered, err := observationpipe.Dial(ctx, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recovered.Close()
+	if err := recovered.Send(ctx, tracking.Observation{
+		SessionID: sessionID, SID: sid, ExecutablePath: executable, State: tracking.ObservationForeground,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	decision, err = recovered.ReadDecision(ctx)
+	if err != nil || decision.Access != managedapps.AccessAllowed {
+		t.Fatalf("foreground reply after recovery = %+v, error = %v, want allowed", decision, err)
+	}
+	select {
+	case <-secondTimer.stopped:
+	case <-ctx.Done():
+		t.Fatal("confirmed replacement did not stop the helper-loss timer")
+	}
 }
 
 func TestServeUpdatesLaunchPolicyWithoutForegroundObservations(t *testing.T) {

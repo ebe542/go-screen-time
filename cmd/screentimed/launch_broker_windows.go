@@ -8,17 +8,20 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/windows"
 
 	"github.com/ebe542/go-screen-time/internal/managedapps"
+	"github.com/ebe542/go-screen-time/internal/observationpipe"
 )
 
 type launchBrokerConfig struct {
 	ExeEnforcementMode string              `json:"exe_enforcement_mode"`
 	Baseline           []string            `json:"baseline"`
 	Children           []launchBrokerChild `json:"children"`
+	CloseHelperPath    string              `json:"close_helper_path"`
 }
 
 type launchBrokerChild struct {
@@ -35,7 +38,13 @@ func runLaunchPolicyBroker(
 	ctx context.Context,
 	configPath string,
 	ready func(),
-	serve func(context.Context, func(), func(map[string][]string) ([]byte, error)) error,
+	serve func(
+		context.Context,
+		func(),
+		func(map[string][]string) ([]byte, error),
+		func(context.Context, observationpipe.HelperLossCloseRequest) error,
+	) error,
+	startClose func(context.Context, string, string, string, []string) error,
 ) error {
 	if !filepath.IsAbs(configPath) {
 		return errors.New("launch broker requires an absolute config path")
@@ -55,6 +64,22 @@ func runLaunchPolicyBroker(
 	}
 	if err := decoder.Decode(new(json.RawMessage)); err != io.EOF {
 		return errors.New("launch broker config must contain exactly one JSON document")
+	}
+
+	if config.CloseHelperPath != "" {
+		if !filepath.IsAbs(config.CloseHelperPath) {
+			return errors.New("close_helper_path must be absolute")
+		}
+		info, err := os.Stat(config.CloseHelperPath)
+		if err != nil {
+			return fmt.Errorf("check close_helper_path: %w", err)
+		}
+		if !info.Mode().IsRegular() {
+			return errors.New("close_helper_path must point to a regular file")
+		}
+		if startClose == nil {
+			return errors.New("close_helper_path requires a close process starter")
+		}
 	}
 
 	exeMode := config.ExeEnforcementMode
@@ -96,7 +121,41 @@ func runLaunchPolicyBroker(
 		return fmt.Errorf("validate launch broker paths: %w", err)
 	}
 
-	return serve(ctx, ready, func(grants map[string][]string) ([]byte, error) {
+	var closeApps func(context.Context, observationpipe.HelperLossCloseRequest) error
+	if config.CloseHelperPath != "" {
+		closeApps = func(ctx context.Context, request observationpipe.HelperLossCloseRequest) error {
+			return closeAppsAfterHelperLoss(ctx, registry, config.CloseHelperPath, request, startClose)
+		}
+	}
+
+	build := func(grants map[string][]string) ([]byte, error) {
 		return managedapps.BuildGrantedLaunchPolicyXMLWithMode(registry, config.Baseline, grants, exeMode)
-	})
+	}
+	return serve(ctx, ready, build, closeApps)
+}
+
+func closeAppsAfterHelperLoss(
+	ctx context.Context,
+	registry *managedapps.Registry,
+	helperPath string,
+	request observationpipe.HelperLossCloseRequest,
+	start func(context.Context, string, string, string, []string) error,
+) error {
+	sessionID, err := strconv.ParseUint(request.SessionID, 10, 32)
+	if err != nil || sessionID == 0 || strconv.FormatUint(sessionID, 10) != request.SessionID {
+		return fmt.Errorf("invalid interactive session ID %q", request.SessionID)
+	}
+	if len(request.AppIDs) == 0 {
+		return errors.New("helper-loss close requires at least one app ID")
+	}
+	if !filepath.IsAbs(helperPath) {
+		return errors.New("helper-loss close requires an absolute configured helper path")
+	}
+
+	paths, err := registry.ResolveLaunchAppPaths(request.ChildSID, request.AppIDs)
+	if err != nil {
+		return fmt.Errorf("resolve helper-loss close apps: %w", err)
+	}
+
+	return start(ctx, helperPath, request.ChildSID, request.SessionID, paths)
 }

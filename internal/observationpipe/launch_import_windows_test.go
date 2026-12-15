@@ -2,10 +2,136 @@ package observationpipe
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 )
+
+func TestSendHelperLossCloseVerifiesBrokerAndChecksReply(t *testing.T) {
+	request := HelperLossCloseRequest{
+		ChildSID: "S-1-5-21-100-200-300-1001", SessionID: "12", AppIDs: []string{"game"},
+	}
+	verifyErr := errors.New("test broker identity mismatch")
+	rejected := errors.New("test broker could not start the helper")
+	for _, tt := range []struct {
+		name      string
+		verifyErr error
+		closeErr  error
+	}{
+		{name: "accepted"},
+		{name: "explicitly rejected", closeErr: rejected},
+		{name: "unverified broker", verifyErr: verifyErr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			sender, receiver := connectTestPipe(t, ctx)
+
+			if tt.verifyErr != nil {
+				err := sender.sendHelperLossClose(ctx, request, func() error { return tt.verifyErr })
+				if !errors.Is(err, tt.verifyErr) {
+					t.Errorf("send error = %v, want the broker verification error", err)
+				}
+				readCtx, stop := context.WithTimeout(ctx, 200*time.Millisecond)
+				defer stop()
+				if payload, err := readFrame(readCtx, receiver.conn); err == nil || payload != nil {
+					t.Errorf("unverified broker received a close frame: %q, error = %v", payload, err)
+				}
+				return
+			}
+
+			served := make(chan error, 1)
+			go func() {
+				err := receiver.serveLaunchPolicyOperation(ctx,
+					func(ctx context.Context) ([]byte, error) { return readFrame(ctx, receiver.conn) },
+					nil, true,
+					func(_ context.Context, got HelperLossCloseRequest) error {
+						if got.ChildSID != request.ChildSID || got.SessionID != request.SessionID ||
+							!slices.Equal(got.AppIDs, request.AppIDs) {
+							t.Errorf("broker received %+v, want %+v", got, request)
+						}
+						return tt.closeErr
+					},
+				)
+				_ = receiver.Close()
+				served <- err
+			}()
+			verified := false
+			err := sender.sendHelperLossClose(ctx, request, func() error {
+				verified = true
+				return nil
+			})
+			if !verified || (err != nil) != (tt.closeErr != nil) {
+				t.Errorf("broker verified = %t, send error = %v, want verification and rejection = %t", verified, err, tt.closeErr != nil)
+			}
+			select {
+			case err := <-served:
+				if !errors.Is(err, tt.closeErr) {
+					t.Errorf("broker error = %v, want %v", err, tt.closeErr)
+				}
+			case <-ctx.Done():
+				t.Fatal("broker did not finish handling the close request")
+			}
+		})
+	}
+}
+
+func TestLaunchPolicyCloseDispatchRequiresAuthentication(t *testing.T) {
+	const child = "S-1-5-21-100-200-300-1001"
+	authErr := errors.New("test client identity rejected")
+	payload := []byte(`{"operation":"close_after_helper_loss","close":{"child_sid":"S-1-5-21-100-200-300-1001","session_id":"12","app_ids":["game"]}}`)
+	for _, tt := range []struct {
+		name    string
+		readErr error
+	}{
+		{name: "authenticated", readErr: nil},
+		{name: "rejected", readErr: authErr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			sender, receiver := connectTestPipe(t, ctx)
+			type outcome struct {
+				err   error
+				calls int
+			}
+			done := make(chan outcome, 1)
+			go func() {
+				var result outcome
+				result.err = receiver.serveLaunchPolicyOperation(ctx,
+					func(context.Context) ([]byte, error) { return payload, tt.readErr },
+					nil, true,
+					func(_ context.Context, request HelperLossCloseRequest) error {
+						result.calls++
+						if request.ChildSID != child || request.SessionID != "12" ||
+							len(request.AppIDs) != 1 || request.AppIDs[0] != "game" {
+							t.Errorf("close request = %+v, want the enrolled game for the child session", request)
+						}
+						return nil
+					},
+				)
+				_ = receiver.Close()
+				done <- result
+			}()
+
+			replyBytes, err := readFrame(ctx, sender.conn)
+			result := <-done
+			if tt.readErr != nil {
+				if !errors.Is(result.err, authErr) || result.calls != 0 || err == nil || replyBytes != nil {
+					t.Fatalf("outcome = %+v, reply = %q, read error = %v, want rejection before dispatch", result, replyBytes, err)
+				}
+				return
+			}
+			var reply launchPolicyProbeReply
+			if err != nil || result.err != nil || result.calls != 1 ||
+				json.Unmarshal(replyBytes, &reply) != nil || !reply.OK {
+				t.Errorf("outcome = %+v, reply = %q, read error = %v, want success after one close request", result, replyBytes, err)
+			}
+		})
+	}
+}
 
 func TestLaunchPolicyImportReplyWaitsForApply(t *testing.T) {
 	const child = "S-1-5-21-100-200-300-1001"

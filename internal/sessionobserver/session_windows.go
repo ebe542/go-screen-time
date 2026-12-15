@@ -16,6 +16,15 @@ const (
 	wtsUnlocked uint32 = 1
 )
 
+// CurrentWindowsSessionIdentity returns the current process account and session.
+func CurrentWindowsSessionIdentity() (SessionSnapshot, error) {
+	id, sid, err := currentWindowsSessionIdentity()
+	if err != nil {
+		return SessionSnapshot{}, err
+	}
+	return SessionSnapshot{ID: id, SID: sid}, nil
+}
+
 func currentWindowsSessionIdentity() (id, sid string, err error) {
 	token := windows.GetCurrentProcessToken()
 
