@@ -15,9 +15,10 @@ import (
 	"github.com/ebe542/go-screen-time/internal/observationpipe"
 )
 
-func TestRunLaunchPolicyBrokerConfiguresCloseHandler(t *testing.T) {
+func TestRunLaunchPolicyBrokerConfiguresHelperHandlers(t *testing.T) {
 	const child = "S-1-5-21-100-200-300-1001"
 	const game = `C:\Games\game.exe`
+	const pipe = `\\.\pipe\custom-observations`
 	dir := t.TempDir()
 	helper := filepath.Join(dir, "sessionhelper.exe")
 	if err := os.WriteFile(helper, []byte("test helper"), 0o600); err != nil {
@@ -27,11 +28,17 @@ func TestRunLaunchPolicyBrokerConfiguresCloseHandler(t *testing.T) {
 	for _, tt := range []struct {
 		name        string
 		path        string
+		restartPipe string
 		wantHandler bool
+		wantRestart bool
 		wantErr     bool
 	}{
 		{name: "disabled by default"},
 		{name: "configured helper", path: helper, wantHandler: true},
+		{name: "configured restart pipe", path: helper, restartPipe: pipe, wantHandler: true, wantRestart: true},
+		{name: "restart without helper", restartPipe: pipe, wantErr: true},
+		{name: "remote restart pipe", path: helper, restartPipe: `\\other-host\pipe\observations`, wantErr: true},
+		{name: "empty restart pipe name", path: helper, restartPipe: `\\.\pipe\`, wantErr: true},
 		{name: "relative path", path: "sessionhelper.exe", wantErr: true},
 		{name: "missing file", path: filepath.Join(dir, "missing.exe"), wantErr: true},
 		{name: "directory", path: dir, wantErr: true},
@@ -46,6 +53,9 @@ func TestRunLaunchPolicyBrokerConfiguresCloseHandler(t *testing.T) {
 			if tt.path != "" {
 				config["close_helper_path"] = tt.path
 			}
+			if tt.restartPipe != "" {
+				config["restart_observation_pipe"] = tt.restartPipe
+			}
 			data, err := json.Marshal(config)
 			if err != nil {
 				t.Fatal(err)
@@ -55,14 +65,31 @@ func TestRunLaunchPolicyBrokerConfiguresCloseHandler(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			serves, starts := 0, 0
+			serves, starts, restarts := 0, 0, 0
 			err = runLaunchPolicyBroker(context.Background(), configPath, func() {},
 				func(ctx context.Context, _ func(), _ func(map[string][]string) ([]byte, error),
 					closeApps func(context.Context, observationpipe.HelperLossCloseRequest) error,
+					restart func(context.Context, observationpipe.HelperRestartRequest) error,
 				) error {
 					serves++
 					if (closeApps != nil) != tt.wantHandler {
 						t.Errorf("close handler present = %t, want %t", closeApps != nil, tt.wantHandler)
+					}
+					if (restart != nil) != tt.wantRestart {
+						t.Errorf("restart handler present = %t, want %t", restart != nil, tt.wantRestart)
+					}
+					if restart != nil {
+						for _, invalid := range []observationpipe.HelperRestartRequest{
+							{ChildSID: child + "0", SessionID: "12"},
+							{ChildSID: child, SessionID: "0"},
+						} {
+							if err := restart(ctx, invalid); err == nil {
+								t.Errorf("restart accepted invalid request %+v", invalid)
+							}
+						}
+						if err := restart(ctx, observationpipe.HelperRestartRequest{ChildSID: child, SessionID: "12"}); err != nil {
+							return err
+						}
 					}
 					if closeApps == nil {
 						return nil
@@ -77,10 +104,18 @@ func TestRunLaunchPolicyBrokerConfiguresCloseHandler(t *testing.T) {
 						t.Errorf("start = (%q, %q, %q, %q), want the configured helper and enrolled game", exe, sid, session, paths)
 					}
 					return nil
+				},
+				func(_ context.Context, exe, sid, session, gotPipe string) error {
+					restarts++
+					if exe != helper || sid != child || session != "12" || gotPipe != pipe {
+						t.Errorf("restart = (%q, %q, %q, %q), want configured helper, child session and local pipe", exe, sid, session, gotPipe)
+					}
+					return nil
 				})
-			if (err != nil) != tt.wantErr || (serves == 1) != !tt.wantErr || (starts == 1) != tt.wantHandler {
-				t.Errorf("error = %v, serves = %d, starts = %d, want error = %t and handler = %t",
-					err, serves, starts, tt.wantErr, tt.wantHandler)
+			if (err != nil) != tt.wantErr || (serves == 1) != !tt.wantErr ||
+				(starts == 1) != tt.wantHandler || (restarts == 1) != tt.wantRestart || restarts > 1 {
+				t.Errorf("error = %v, serves = %d, starts = %d, restarts = %d, want error = %t, close = %t, restart = %t",
+					err, serves, starts, restarts, tt.wantErr, tt.wantHandler, tt.wantRestart)
 			}
 		})
 	}
@@ -144,6 +179,45 @@ func TestStartHelperLossCloseInSessionVerifiesToken(t *testing.T) {
 			}
 			if tt.queryErr != nil && !errors.Is(err, tt.queryErr) || tt.startErr != nil && !errors.Is(err, tt.startErr) {
 				t.Errorf("error = %v, want the original query or process start error", err)
+			}
+		})
+	}
+}
+
+func TestStartHelperRestartInSessionVerifiesToken(t *testing.T) {
+	const child = "S-1-5-21-100-200-300-1001"
+	const exe = `C:\Program Files\GoScreenTime\sessionhelper.exe`
+	const pipe = `\\.\pipe\custom-observations`
+	for _, tt := range []struct {
+		name        string
+		sid         string
+		session     uint32
+		wantStarted bool
+	}{
+		{name: "matching token", sid: child, session: 12, wantStarted: true},
+		{name: "different account", sid: child + "0", session: 12},
+		{name: "different session", sid: child, session: 13},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			starts, releases := 0, 0
+			err := startHelperRestartInSession(context.Background(), exe, child, 12, pipe,
+				func(sessionID uint32) (helperLossSessionToken, error) {
+					if sessionID != 12 {
+						t.Errorf("queried session = %d, want 12", sessionID)
+					}
+					return helperLossSessionToken{token: 123, sid: tt.sid, sessionID: tt.session,
+						release: func() { releases++ }}, nil
+				},
+				func(_ context.Context, token windows.Token, path string, args []string) error {
+					starts++
+					if token != 123 || path != exe || !slices.Equal(args, []string{"-pipe", pipe, "-headless"}) || releases != 0 {
+						t.Errorf("start = (%v, %q, %q), releases = %d", token, path, args, releases)
+					}
+					return nil
+				})
+			if (err == nil) != tt.wantStarted || (starts == 1) != tt.wantStarted || starts > 1 || releases != 1 {
+				t.Errorf("error = %v, starts = %d, releases = %d, want start = %t and one release",
+					err, starts, releases, tt.wantStarted)
 			}
 		})
 	}

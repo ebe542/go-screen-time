@@ -174,6 +174,10 @@ func TestServeUpdatesLaunchGrantsWhenHelperConnectsAndDisconnects(t *testing.T) 
 	defer cancel()
 	sent := make(chan map[string][]string, 4)
 	closeRequests := make(chan control.ObservationConnection, 1)
+	restartRequests := make(chan control.ObservationConnection, 4)
+	reports := make(chan Report, 4)
+	restartErr := errors.New("test helper restart failed")
+	var restartCalls atomic.Int32
 	type testCloseTimer struct {
 		delay   time.Duration
 		fired   chan time.Time
@@ -192,7 +196,11 @@ func TestServeUpdatesLaunchGrantsWhenHelperConnectsAndDisconnects(t *testing.T) 
 		done <- serveWithLaunchPolicyAndHelperLoss(ctx, listener, intake,
 			func() (string, error) { return sessionID, nil },
 			func() time.Time { return time.Unix(0, clock.Load()).UTC() },
-			nil, nil, updater, nil,
+			func(report Report) {
+				if report.ConnectionID == 0 && report.Err != nil {
+					reports <- report
+				}
+			}, nil, updater, nil,
 			func(ctx context.Context, lost control.ObservationConnection) error {
 				select {
 				case closeRequests <- lost:
@@ -205,6 +213,17 @@ func TestServeUpdatesLaunchGrantsWhenHelperConnectsAndDisconnects(t *testing.T) 
 				timer := testCloseTimer{delay: delay, fired: make(chan time.Time, 1), stopped: make(chan struct{})}
 				timers <- timer
 				return timer.fired, func() { close(timer.stopped) }
+			}, func(ctx context.Context, lost control.ObservationConnection) error {
+				attempt := restartCalls.Add(1)
+				select {
+				case restartRequests <- lost:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				if attempt == 1 {
+					return restartErr
+				}
+				return nil
 			})
 	}()
 	defer func() {
@@ -254,6 +273,29 @@ func TestServeUpdatesLaunchGrantsWhenHelperConnectsAndDisconnects(t *testing.T) 
 	}
 	assertGrants("writer")
 
+	waitForRestart := func() control.ObservationConnection {
+		t.Helper()
+		select {
+		case lost := <-restartRequests:
+			if lost.ID == 0 || lost.SID != sid || lost.SessionID != sessionID {
+				t.Errorf("restart request = %+v, want the disconnected child session", lost)
+			}
+			return lost
+		case <-ctx.Done():
+			t.Fatal("service did not request a restart before the close deadline")
+			return control.ObservationConnection{}
+		}
+	}
+	firstLost := waitForRestart()
+	select {
+	case report := <-reports:
+		if !errors.Is(report.Err, restartErr) {
+			t.Errorf("restart report = %+v, want %v", report, restartErr)
+		}
+	case <-ctx.Done():
+		t.Fatal("service did not report the failed restart")
+	}
+
 	waitForCloseTimer := func() testCloseTimer {
 		t.Helper()
 		select {
@@ -273,7 +315,7 @@ func TestServeUpdatesLaunchGrantsWhenHelperConnectsAndDisconnects(t *testing.T) 
 	firstTimer.fired <- deadline
 	select {
 	case lost := <-closeRequests:
-		if lost.ID == 0 || lost.SID != sid || lost.SessionID != sessionID {
+		if lost != firstLost {
 			t.Errorf("close request = %+v, want the disconnected child session", lost)
 		}
 	case <-ctx.Done():
@@ -302,6 +344,11 @@ func TestServeUpdatesLaunchGrantsWhenHelperConnectsAndDisconnects(t *testing.T) 
 	}
 	assertGrants("writer")
 	secondTimer := waitForCloseTimer()
+	secondLost := waitForRestart()
+	if secondLost.ID <= firstLost.ID || restartCalls.Load() != 2 {
+		t.Errorf("restart calls = %d, first lost = %+v, second lost = %+v, want one restart per loss",
+			restartCalls.Load(), firstLost, secondLost)
+	}
 
 	recovered, err := observationpipe.Dial(ctx, name)
 	if err != nil {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -22,6 +23,7 @@ type launchPolicyGrantsRequest struct {
 	Operation string                  `json:"operation"`
 	Grants    map[string][]string     `json:"grants"`
 	Close     *HelperLossCloseRequest `json:"close,omitempty"`
+	Restart   *HelperRestartRequest   `json:"restart,omitempty"`
 }
 
 // HelperLossCloseRequest identifies the session and apps for a close attempt.
@@ -29,6 +31,12 @@ type HelperLossCloseRequest struct {
 	ChildSID  string   `json:"child_sid"`
 	SessionID string   `json:"session_id"`
 	AppIDs    []string `json:"app_ids"`
+}
+
+// HelperRestartRequest identifies the child session that needs a monitoring helper.
+type HelperRestartRequest struct {
+	ChildSID  string `json:"child_sid"`
+	SessionID string `json:"session_id"`
 }
 
 // ErrLaunchPolicyGrantsRejected indicates that the broker rejected a grant request.
@@ -46,7 +54,7 @@ func (r *Receiver) serveLaunchPolicyRequest(
 			return err
 		}
 	}
-	return r.serveLaunchPolicyOperation(ctx, readAuthenticated, apply, false, nil)
+	return r.serveLaunchPolicyOperation(ctx, readAuthenticated, apply, false, nil, nil)
 }
 
 func (r *Receiver) serveLaunchPolicyImportRequest(
@@ -54,7 +62,7 @@ func (r *Receiver) serveLaunchPolicyImportRequest(
 	readAuthenticated func(context.Context) ([]byte, error),
 	apply func(context.Context, map[string][]string) error,
 ) error {
-	return r.serveLaunchPolicyOperation(ctx, readAuthenticated, apply, true, nil)
+	return r.serveLaunchPolicyOperation(ctx, readAuthenticated, apply, true, nil, nil)
 }
 
 func (r *Receiver) serveLaunchPolicyOperation(
@@ -63,6 +71,7 @@ func (r *Receiver) serveLaunchPolicyOperation(
 	apply func(context.Context, map[string][]string) error,
 	reportApplyError bool,
 	closeApps func(context.Context, HelperLossCloseRequest) error,
+	restartHelper func(context.Context, HelperRestartRequest) error,
 ) error {
 	readCtx, cancelRead := context.WithTimeout(ctx, 5*time.Second)
 	payload, err := readAuthenticated(readCtx)
@@ -95,6 +104,14 @@ func (r *Receiver) serveLaunchPolicyOperation(
 		closeCtx, cancelClose := context.WithTimeout(ctx, 10*time.Second)
 		applyErr = closeApps(closeCtx, *request.Close)
 		cancelClose()
+	case "restart_helper":
+		if restartHelper == nil || request.Restart == nil {
+			return errors.New("launch policy restart handler or request is unavailable")
+		}
+
+		restartCtx, cancelRestart := context.WithTimeout(ctx, 10*time.Second)
+		applyErr = restartHelper(restartCtx, *request.Restart)
+		cancelRestart()
 	default:
 		return errors.New("unsupported launch policy operation")
 	}
@@ -223,34 +240,60 @@ func (s *Sender) sendHelperLossClose(
 	request HelperLossCloseRequest,
 	verifyServer func() error,
 ) error {
+	return s.sendHelperAction(ctx, launchPolicyGrantsRequest{
+		Operation: "close_after_helper_loss",
+		Close:     &request,
+	}, "helper-loss close", verifyServer)
+}
+
+// SendHelperRestart requests a monitoring helper from the verified broker.
+func (s *Sender) SendHelperRestart(ctx context.Context, request HelperRestartRequest) error {
+	return s.sendHelperRestart(ctx, request, func() error {
+		return verifyServiceServer(s.ServerPID, func() (uint32, bool, error) {
+			return queryNamedServiceStatus(LaunchPolicyServiceName)
+		})
+	})
+}
+
+func (s *Sender) sendHelperRestart(
+	ctx context.Context,
+	request HelperRestartRequest,
+	verifyServer func() error,
+) error {
+	return s.sendHelperAction(ctx, launchPolicyGrantsRequest{
+		Operation: "restart_helper",
+		Restart:   &request,
+	}, "helper restart", verifyServer)
+}
+
+func (s *Sender) sendHelperAction(
+	ctx context.Context,
+	frame launchPolicyGrantsRequest,
+	description string,
+	verifyServer func() error,
+) error {
 	if err := verifyServer(); err != nil {
 		return fmt.Errorf("verify launch policy broker: %w", err)
 	}
-
-	frame := launchPolicyGrantsRequest{
-		Operation: "close_after_helper_loss",
-		Close:     &request,
-	}
 	if err := writeFrame(ctx, s.conn, frame); err != nil {
-		return fmt.Errorf("write helper-loss close request: %w", err)
+		return fmt.Errorf("write %s request: %w", description, err)
 	}
 
 	payload, err := readFrame(ctx, s.conn)
 	if err != nil {
-		return fmt.Errorf("read helper-loss close reply: %w", err)
+		return fmt.Errorf("read %s reply: %w", description, err)
 	}
-
 	var reply struct {
 		OK *bool `json:"ok"`
 	}
 	if err := json.Unmarshal(payload, &reply); err != nil {
-		return fmt.Errorf("decode helper-loss close reply: %w", err)
+		return fmt.Errorf("decode %s reply: %w", description, err)
 	}
 	if reply.OK == nil {
-		return errors.New("helper-loss close reply is missing ok")
+		return fmt.Errorf("%s reply is missing ok", description)
 	}
 	if !*reply.OK {
-		return errors.New("broker rejected the helper-loss close request")
+		return fmt.Errorf("broker rejected the %s request", description)
 	}
 	return nil
 }
@@ -296,13 +339,80 @@ func ServeLaunchPolicyImports(
 	serviceSID *windows.SID,
 	apply func(context.Context, map[string][]string) error,
 	closeApps func(context.Context, HelperLossCloseRequest) error,
+	restartHelper func(context.Context, HelperRestartRequest) error,
 	report func(error),
 ) error {
-	return serveLaunchPolicyConnections(ctx, listener, serviceSID, report,
-		func(receiver *Receiver, readAuthenticated func(context.Context) ([]byte, error)) error {
-			return receiver.serveLaunchPolicyOperation(ctx, readAuthenticated, apply, true, closeApps)
+	if serviceSID == nil {
+		return errors.New("launch policy server requires a service SID")
+	}
+	return serveLaunchPolicyImportsWithReader(
+		ctx, listener,
+		func(ctx context.Context, receiver *Receiver) ([]byte, error) {
+			return receiver.readLaunchPolicyFrame(ctx, serviceSID)
 		},
+		apply, closeApps, restartHelper, report,
 	)
+}
+
+func serveLaunchPolicyImportsWithReader(
+	ctx context.Context,
+	listener *Listener,
+	readAuthenticated func(context.Context, *Receiver) ([]byte, error),
+	apply func(context.Context, map[string][]string) error,
+	closeApps func(context.Context, HelperLossCloseRequest) error,
+	restartHelper func(context.Context, HelperRestartRequest) error,
+	report func(error),
+) error {
+	runCtx, cancel := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	defer func() {
+		cancel()
+		workers.Wait()
+	}()
+
+	var applySerially func(context.Context, map[string][]string) error
+	if apply != nil {
+		importSlot := make(chan struct{}, 1)
+		applySerially = func(ctx context.Context, grants map[string][]string) error {
+			select {
+			case importSlot <- struct{}{}:
+				defer func() { <-importSlot }()
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return apply(ctx, grants)
+		}
+	}
+
+	var reportMu sync.Mutex
+	for {
+		receiver, err := listener.Accept(runCtx)
+		if err != nil {
+			if runCtx.Err() != nil {
+				return runCtx.Err()
+			}
+			return fmt.Errorf("accept launch policy request: %w", err)
+		}
+
+		workers.Go(func() {
+			err := receiver.serveLaunchPolicyOperation(
+				runCtx,
+				func(ctx context.Context) ([]byte, error) {
+					return readAuthenticated(ctx, receiver)
+				},
+				applySerially, true, closeApps, restartHelper,
+			)
+			_ = receiver.Close()
+			if err != nil && report != nil {
+				reportMu.Lock()
+				report(err)
+				reportMu.Unlock()
+			}
+		})
+	}
 }
 
 func serveLaunchPolicyConnections(

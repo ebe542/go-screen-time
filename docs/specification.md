@@ -425,6 +425,16 @@ When an active helper disconnects, the observation service starts a five-second 
 
 For the VM smoke test, use a fresh database and a five-minute limit for `winver.exe`. Start the monitoring helper as the child, open `winver.exe`, and stop the helper while the dialog is still open. Keep both services running. In the verified run the dialog closed about seven seconds after the helper stopped, and Windows blocked a new launch. The five-second timer controls dispatch of the request. Broker processing, process startup, and the application's response determine when the window closes.
 
+#### Restart the monitoring helper after a disconnect
+
+Set `restart_observation_pipe` in the broker configuration to the same local pipe name used by the observation service and set `close_helper_path` to the installed SessionHelper executable. Start the observation service with `-enable-launch-broker` and `-enable-helper-restart`. Add `-enable-helper-loss-close` to use the five-second close fallback.
+
+After a confirmed monitoring helper disconnects, the observation service requests one restart for that child session. The broker starts the replacement with `-pipe` and `-headless` under the child's Windows account. Helper requests can run during a policy import. Policy imports run one at a time. A confirmed observation from the replacement restores eligibility for timed launch grants and cancels a pending close request for the same child and session.
+
+In the Windows 11 VM, terminating the monitoring helper with `winver.exe` open produced a replacement with a new process ID in the same session. The replacement resumed sending observations before the five-second close deadline, and the window stayed open.
+
+For service diagnostics, add `-service-log "<absolute path>"` to each service's startup arguments and restart the services. Use separate files for the observer and broker in a protected directory writable by the corresponding service account. The observer log shows helper connections, access decisions, and request errors. The broker log shows helper process IDs and start arguments. Match the timestamps to distinguish a connection timeout from a process that started and exited before sending an observation. Logs may contain account SIDs and executable paths. The flag is optional, and the service appends to the selected file without rotating it.
+
 ### Broker audit smoke test
 
 Use an isolated Windows 11 VM with a standard local account named `child`, a Hyper-V checkpoint, and empty local and effective AppLocker policies. Run the setup in an elevated PowerShell session inside the VM or through an elevated PowerShell Direct session. Use fresh test service registrations and administrator-controlled file locations. The minimal baseline below is for audit testing only.

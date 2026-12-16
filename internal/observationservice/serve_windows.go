@@ -62,7 +62,7 @@ func serveWithLaunchPolicy(
 	ticks <-chan time.Time,
 ) error {
 	return serveWithLaunchPolicyAndHelperLoss(
-		ctx, listener, intake, activeSession, now, report, redeem, updater, ticks, nil, nil,
+		ctx, listener, intake, activeSession, now, report, redeem, updater, ticks, nil, nil, nil,
 	)
 }
 
@@ -90,6 +90,7 @@ func serveWithLaunchPolicyAndHelperLoss(
 	ticks <-chan time.Time,
 	requestClose func(context.Context, control.ObservationConnection) error,
 	startCloseTimer func(time.Duration) (<-chan time.Time, func()),
+	requestRestart func(context.Context, control.ObservationConnection) error,
 ) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup
@@ -153,7 +154,7 @@ func serveWithLaunchPolicyAndHelperLoss(
 	}
 
 	var closeSchedule helperLossCloseSchedule
-	closeErrors := make(chan error)
+	helperActionErrors := make(chan error)
 
 	if startCloseTimer == nil {
 		startCloseTimer = func(delay time.Duration) (<-chan time.Time, func()) {
@@ -250,6 +251,18 @@ func serveWithLaunchPolicyAndHelperLoss(
 					closeSchedule.schedule(previous, at)
 					syncCloseTimer(at)
 				}
+
+				if requestRestart != nil && previous.ID != 0 && previous.ID == event.connectionID {
+					workers.Go(func() {
+						if err := requestRestart(runCtx, previous); err != nil {
+							select {
+							case helperActionErrors <- fmt.Errorf("restart session helper: %w", err):
+							case <-runCtx.Done():
+							}
+						}
+					})
+				}
+
 				refreshAfterMonitoringChange(previous.SID, at)
 
 				result := Report{ConnectionID: event.connectionID, Disconnected: true}
@@ -317,7 +330,7 @@ func serveWithLaunchPolicyAndHelperLoss(
 				}
 			}
 			queueLaunchPolicy(at)
-		case err := <-closeErrors:
+		case err := <-helperActionErrors:
 			if report != nil {
 				report(Report{Err: err})
 			}
@@ -328,7 +341,7 @@ func serveWithLaunchPolicyAndHelperLoss(
 				workers.Go(func() {
 					if err := requestClose(runCtx, lost); err != nil {
 						select {
-						case closeErrors <- fmt.Errorf("close timed apps after helper loss: %w", err):
+						case helperActionErrors <- fmt.Errorf("close timed apps after helper loss: %w", err):
 						case <-runCtx.Done():
 						}
 					}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"strconv"
 	"unsafe"
 
@@ -22,6 +23,25 @@ func startHelperLossCloseInSession(
 	helperPath, childSID string,
 	sessionID uint32,
 	executablePaths []string,
+	queryToken func(uint32) (helperLossSessionToken, error),
+	start func(context.Context, windows.Token, string, []string) error,
+) error {
+	args := []string{
+		"close-after-helper-loss",
+		"-sid", childSID,
+		"-session", strconv.FormatUint(uint64(sessionID), 10),
+	}
+	for _, path := range executablePaths {
+		args = append(args, "-exe", path)
+	}
+	return startHelperInVerifiedSession(ctx, helperPath, childSID, sessionID, args, queryToken, start)
+}
+
+func startHelperInVerifiedSession(
+	ctx context.Context,
+	helperPath, childSID string,
+	sessionID uint32,
+	args []string,
 	queryToken func(uint32) (helperLossSessionToken, error),
 	start func(context.Context, windows.Token, string, []string) error,
 ) error {
@@ -46,17 +66,8 @@ func startHelperLossCloseInSession(
 		return err
 	}
 
-	args := []string{
-		"close-after-helper-loss",
-		"-sid", childSID,
-		"-session", strconv.FormatUint(uint64(sessionID), 10),
-	}
-	for _, path := range executablePaths {
-		args = append(args, "-exe", path)
-	}
-
 	if err := start(ctx, sessionToken.token, helperPath, args); err != nil {
-		return fmt.Errorf("start helper-loss close in session %d: %w", sessionID, err)
+		return fmt.Errorf("start session helper in session %d: %w", sessionID, err)
 	}
 	return nil
 }
@@ -72,7 +83,21 @@ func startWindowsHelperLossClose(
 	}
 	return startHelperLossCloseInSession(
 		ctx, helperPath, childSID, uint32(sessionID), executablePaths,
-		queryHelperLossSessionToken, createHelperLossCloseProcess,
+		queryHelperLossSessionToken, createSessionHelperProcess,
+	)
+}
+
+func startWindowsHelperRestart(
+	ctx context.Context,
+	helperPath, childSID, session, observationPipe string,
+) error {
+	sessionID, err := strconv.ParseUint(session, 10, 32)
+	if err != nil {
+		return fmt.Errorf("parse helper restart session ID: %w", err)
+	}
+	return startHelperRestartInSession(
+		ctx, helperPath, childSID, uint32(sessionID), observationPipe,
+		queryHelperLossSessionToken, createSessionHelperProcess,
 	)
 }
 
@@ -106,7 +131,7 @@ func queryHelperLossSessionToken(sessionID uint32) (helperLossSessionToken, erro
 	}, nil
 }
 
-func createHelperLossCloseProcess(
+func createSessionHelperProcess(
 	ctx context.Context,
 	token windows.Token,
 	helperPath string,
@@ -148,7 +173,23 @@ func createHelperLossCloseProcess(
 		return fmt.Errorf("create helper close process: %w", err)
 	}
 
+	log.Printf("started session helper: pid=%d args=%q", process.ProcessId, args)
+
 	_ = windows.CloseHandle(process.Thread)
 	_ = windows.CloseHandle(process.Process)
 	return nil
+}
+
+func startHelperRestartInSession(
+	ctx context.Context,
+	helperPath, childSID string,
+	sessionID uint32,
+	observationPipe string,
+	queryToken func(uint32) (helperLossSessionToken, error),
+	start func(context.Context, windows.Token, string, []string) error,
+) error {
+	return startHelperInVerifiedSession(
+		ctx, helperPath, childSID, sessionID,
+		[]string{"-pipe", observationPipe, "-headless"}, queryToken, start,
+	)
 }

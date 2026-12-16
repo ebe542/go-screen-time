@@ -53,7 +53,7 @@ func Listen(name string) (*Listener, error) {
 }
 
 func listenWithSecurity(name, security string) (*Listener, error) {
-	if err := validatePipeName(name); err != nil {
+	if err := ValidateLocalPipeName(name); err != nil {
 		return nil, err
 	}
 	listener, err := winio.ListenPipe(name, &winio.PipeConfig{
@@ -130,7 +130,7 @@ func (l *Listener) Close() error { return l.listener.Close() }
 
 // Dial connects to a local pipe and allows the peer to identify the caller.
 func Dial(ctx context.Context, name string) (*Sender, error) {
-	if err := validatePipeName(name); err != nil {
+	if err := ValidateLocalPipeName(name); err != nil {
 		return nil, err
 	}
 	conn, err := winio.DialPipeAccessImpLevel(
@@ -149,7 +149,8 @@ func (s *Sender) Close() error { return s.conn.Close() }
 
 func (r *Receiver) Close() error { return r.conn.Close() }
 
-func validatePipeName(name string) error {
+// ValidateLocalPipeName checks that name identifies a local Windows named pipe.
+func ValidateLocalPipeName(name string) error {
 	if len(name) <= len(localPipePrefix) ||
 		!strings.HasPrefix(strings.ToLower(name), localPipePrefix) {
 		return errors.New("observation pipe requires a local Windows pipe name")

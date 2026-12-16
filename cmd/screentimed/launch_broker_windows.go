@@ -18,10 +18,11 @@ import (
 )
 
 type launchBrokerConfig struct {
-	ExeEnforcementMode string              `json:"exe_enforcement_mode"`
-	Baseline           []string            `json:"baseline"`
-	Children           []launchBrokerChild `json:"children"`
-	CloseHelperPath    string              `json:"close_helper_path"`
+	ExeEnforcementMode     string              `json:"exe_enforcement_mode"`
+	Baseline               []string            `json:"baseline"`
+	Children               []launchBrokerChild `json:"children"`
+	CloseHelperPath        string              `json:"close_helper_path"`
+	RestartObservationPipe string              `json:"restart_observation_pipe"`
 }
 
 type launchBrokerChild struct {
@@ -43,8 +44,10 @@ func runLaunchPolicyBroker(
 		func(),
 		func(map[string][]string) ([]byte, error),
 		func(context.Context, observationpipe.HelperLossCloseRequest) error,
+		func(context.Context, observationpipe.HelperRestartRequest) error,
 	) error,
 	startClose func(context.Context, string, string, string, []string) error,
+	startRestart func(context.Context, string, string, string, string) error,
 ) error {
 	if !filepath.IsAbs(configPath) {
 		return errors.New("launch broker requires an absolute config path")
@@ -79,6 +82,15 @@ func runLaunchPolicyBroker(
 		}
 		if startClose == nil {
 			return errors.New("close_helper_path requires a close process starter")
+		}
+	}
+
+	if config.RestartObservationPipe != "" {
+		if config.CloseHelperPath == "" || startRestart == nil {
+			return errors.New("restart_observation_pipe requires close_helper_path and a restart process starter")
+		}
+		if err := observationpipe.ValidateLocalPipeName(config.RestartObservationPipe); err != nil {
+			return fmt.Errorf("invalid restart_observation_pipe: %w", err)
 		}
 	}
 
@@ -131,7 +143,21 @@ func runLaunchPolicyBroker(
 	build := func(grants map[string][]string) ([]byte, error) {
 		return managedapps.BuildGrantedLaunchPolicyXMLWithMode(registry, config.Baseline, grants, exeMode)
 	}
-	return serve(ctx, ready, build, closeApps)
+	var restartHelper func(context.Context, observationpipe.HelperRestartRequest) error
+	if config.RestartObservationPipe != "" {
+		restartHelper = func(ctx context.Context, request observationpipe.HelperRestartRequest) error {
+			sessionID, err := strconv.ParseUint(request.SessionID, 10, 32)
+			if err != nil || sessionID == 0 || strconv.FormatUint(sessionID, 10) != request.SessionID {
+				return fmt.Errorf("invalid interactive session ID %q", request.SessionID)
+			}
+			if _, ok := registry.Profile(request.ChildSID); !ok {
+				return errors.New("helper restart requires an enrolled child account")
+			}
+			return startRestart(ctx, config.CloseHelperPath, request.ChildSID,
+				request.SessionID, config.RestartObservationPipe)
+		}
+	}
+	return serve(ctx, ready, build, closeApps, restartHelper)
 }
 
 func closeAppsAfterHelperLoss(

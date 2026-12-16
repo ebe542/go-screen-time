@@ -21,11 +21,12 @@ import (
 const maximumObservationGap = 15 * time.Second
 
 type launchControlOptions struct {
-	baseline          []string
-	backend           launchPolicyBackend
-	interval          time.Duration
-	brokerPipe        string
-	closeOnHelperLoss bool
+	baseline            []string
+	backend             launchPolicyBackend
+	interval            time.Duration
+	brokerPipe          string
+	closeOnHelperLoss   bool
+	restartOnHelperLoss bool
 }
 
 // RunWithReadiness starts the configured pipes and reports when they are open.
@@ -44,7 +45,7 @@ func RunWithReadiness(
 func RunWithLaunchBroker(
 	ctx context.Context,
 	configPath, dbPath, pipeName, brokerPipe string,
-	closeOnHelperLoss bool,
+	closeOnHelperLoss, restartOnHelperLoss bool,
 	location *time.Location,
 	report func(Report),
 	ready func(),
@@ -52,9 +53,10 @@ func RunWithLaunchBroker(
 	return runWithParentPipe(
 		ctx, configPath, dbPath, pipeName, pipeName+"-parent", location, report, ready,
 		&launchControlOptions{
-			brokerPipe:        brokerPipe,
-			interval:          5 * time.Second,
-			closeOnHelperLoss: closeOnHelperLoss,
+			brokerPipe:          brokerPipe,
+			interval:            5 * time.Second,
+			closeOnHelperLoss:   closeOnHelperLoss,
+			restartOnHelperLoss: restartOnHelperLoss,
 		},
 	)
 }
@@ -247,10 +249,34 @@ func runWithParentPipe(
 		}
 	}
 
+	var requestRestart func(context.Context, control.ObservationConnection) error
+	if launch != nil && launch.brokerPipe != "" && launch.restartOnHelperLoss {
+		requestRestart = func(ctx context.Context, lost control.ObservationConnection) error {
+			if _, ok := activeRules.Registry().Profile(lost.SID); !ok {
+				return nil
+			}
+
+			dialCtx, cancelDial := context.WithTimeout(ctx, 5*time.Second)
+			sender, err := observationpipe.Dial(dialCtx, launch.brokerPipe)
+			cancelDial()
+			if err != nil {
+				return fmt.Errorf("connect to launch policy broker: %w", err)
+			}
+			defer sender.Close()
+
+			requestCtx, cancelRequest := context.WithTimeout(ctx, 2*time.Minute+15*time.Second)
+			defer cancelRequest()
+			return sender.SendHelperRestart(requestCtx, observationpipe.HelperRestartRequest{
+				ChildSID:  lost.SID,
+				SessionID: lost.SessionID,
+			})
+		}
+	}
+
 	serveObservations := func(ctx context.Context) error {
 		return serveWithLaunchPolicyAndHelperLoss(
 			ctx, listener, intake, activeConsoleSession, time.Now,
-			report, redeem, updater, ticks, requestClose, nil,
+			report, redeem, updater, ticks, requestClose, nil, requestRestart,
 		)
 	}
 

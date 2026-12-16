@@ -35,7 +35,24 @@ func main() {
 		"enable-helper-loss-close", false,
 		"request closure of timed apps when the session helper remains unavailable",
 	)
+	enableHelperRestart := flag.Bool(
+		"enable-helper-restart", false,
+		"restart the monitoring helper after it disconnects",
+	)
+	serviceLog := flag.String("service-log", "", "write service diagnostics to this file")
 	flag.Parse()
+
+	if *serviceLog != "" {
+		if !filepath.IsAbs(*serviceLog) {
+			log.Fatal("-service-log requires an absolute path")
+		}
+		file, err := os.OpenFile(*serviceLog, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			log.Fatalf("open service log: %v", err)
+		}
+		defer file.Close()
+		log.SetOutput(file)
+	}
 
 	isService, err := svc.IsWindowsService()
 	if err != nil {
@@ -49,6 +66,10 @@ func main() {
 
 	if *enableHelperLossClose && !*enableLaunchBroker {
 		log.Fatal("-enable-helper-loss-close requires -enable-launch-broker")
+	}
+
+	if *enableHelperRestart && !*enableLaunchBroker {
+		log.Fatal("-enable-helper-restart requires -enable-launch-broker")
 	}
 
 	if *probeGrantChild != "" && (*probeService != "client" || *probeClient || *brokerConfig != "") {
@@ -79,10 +100,12 @@ func main() {
 						ready func(),
 						build func(map[string][]string) ([]byte, error),
 						closeApps func(context.Context, observationpipe.HelperLossCloseRequest) error,
+						restartHelper func(context.Context, observationpipe.HelperRestartRequest) error,
 					) error {
-						return serveLaunchBrokerImports(ctx, ready, *brokerJournal, build, closeApps)
+						return serveLaunchBrokerImports(ctx, ready, *brokerJournal, build, closeApps, restartHelper)
 					},
 					startWindowsHelperLossClose,
+					startWindowsHelperRestart,
 				)
 			},
 		}
@@ -144,7 +167,7 @@ func main() {
 				if *enableLaunchBroker {
 					return observationservice.RunWithLaunchBroker(
 						ctx, *configPath, *dbPath, *pipeName, launchPolicyProbePipe, *enableHelperLossClose,
-						time.Local, logReport, ready,
+						*enableHelperRestart, time.Local, logReport, ready,
 					)
 				}
 				return observationservice.RunWithReadiness(

@@ -56,6 +56,7 @@ func run() error {
 	timedPath := flag.String("timed-exe", "", "full path of the time-limited test executable")
 	unrestrictedPath := flag.String("unrestricted-exe", "", "full path of the unrestricted test executable")
 	pipeName := flag.String("pipe", "", "send observations to a local service pipe")
+	headless := flag.Bool("headless", false, "omit observation output on stdout")
 	flag.Parse()
 
 	if *pipeName != "" && (*dbPath != "" || *timedPath != "" || *unrestrictedPath != "") {
@@ -156,7 +157,9 @@ func run() error {
 			}
 			line.MediaUsage = used.String()
 		}
-
+		if *headless {
+			return nil
+		}
 		return output.Encode(line)
 	})
 	if errors.Is(err, context.Canceled) {
