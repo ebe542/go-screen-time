@@ -145,6 +145,47 @@ MSYS2_ARG_CONV_EXCL='*' whoami.exe /user
 
 Use `HH:MM` for window boundaries. The start is inclusive and the end is exclusive. Use `00:00` to `24:00` for an all-day window. Split a window that crosses midnight into separate windows on each side of the day boundary. Double backslashes in JSON paths. The loader rejects unknown fields and ambiguous executable assignments. Website entries are planned.
 
+### Launch broker configuration
+
+Save this example as `broker.json` alongside the example `profiles.json` above. Replace the sample SID and executable paths in both files with values from the target PC. Keep the same child SIDs, app IDs, and executable paths in both files. The observation service reads schedules and budgets from `profiles.json`. The broker reads executable paths from `broker.json` when it receives approved app IDs.
+
+```json
+{
+  "exe_enforcement_mode": "AuditOnly",
+  "baseline": [
+    "%WINDIR%\\explorer.exe",
+    "C:\\Program Files\\GoScreenTime\\sessionhelper.exe"
+  ],
+  "children": [
+    {
+      "sid": "S-1-5-21-100-200-300-1001",
+      "apps": [
+        {
+          "id": "example-game",
+          "executable_paths": [
+            "C:\\Games\\Example\\game.exe",
+            "C:\\Games\\Example\\launcher.exe"
+          ]
+        },
+        {
+          "id": "school-writer",
+          "executable_paths": ["C:\\School\\writer.exe"]
+        }
+      ]
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `exe_enforcement_mode` | Defaults to `AuditOnly`. Set `Enabled` to enforce executable launch rules after verifying the complete Windows baseline on the target machine. |
+| `baseline` | Required non-empty array of path strings. The broker always includes these paths in managed child launch grants. Use the actual installed helper path. The example uses a minimal audit baseline. |
+| `children` | Required non-empty array of managed child accounts. Each child has its Windows SID and an app list. |
+| `apps` | Each entry contains an app ID and its absolute executable paths. Use an empty array for a child who only needs the baseline. |
+| `close_helper_path` | Optional absolute path to the installed helper for [closing apps after helper loss](#close-running-apps-after-helper-loss). |
+| `restart_observation_pipe` | Optional local observation pipe name for [helper restart](#restart-the-monitoring-helper-after-a-disconnect). Requires `close_helper_path`. |
+
 ### Console service and named pipe smoke test
 
 Run both commands from Git Bash in the active Windows console session. Use a separate SQLite database and a JSON profile for the current account SID. Configure one media app with an all-day window and a one-minute app limit. Set the shared weekday and weekend budgets above one minute. Add a school app without a `policy` field and leave a third app off the allowlist. Use the full executable paths from the observation output, with JSON escaping for backslashes.
@@ -225,6 +266,27 @@ When the service shows `Running`, sign in to the child account and start the hel
 & "$env:ProgramFiles\GoScreenTime\sessionhelper.exe" -pipe '\\.\pipe\go-screen-time-observations'
 ```
 
+### Automated fresh installation
+
+Put `install.ps1`, `screentimed.exe`, `sessionhelper.exe`, [`profiles.json`](#console-service-configuration), and [`broker.json`](#launch-broker-configuration) in the same source directory. The VM installation test used `AuditOnly` and a running Application Identity service.
+
+Run the plan and source checks from the package directory before installing. The plan prints JSON, and the source check verifies the required files, JSON syntax, and the broker baseline shape.
+
+```powershell
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\install.ps1 -Plan
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\install.ps1 -ValidateOnly
+```
+
+In elevated PowerShell, run the installer from a fresh machine state with empty local and effective AppLocker policies and the two service names and installation locations available.
+
+```powershell
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+The script installs the service files in `%ProgramData%\GoScreenTime` and the interactive helper in `%ProgramFiles%\GoScreenTime`. It registers and starts `GoScreenTimePolicy` as LocalSystem and `GoScreenTime` as LocalService with an unrestricted service SID. Both services start automatically, and the observer depends on the broker. The script configures restart actions for both services.
+
+The Windows 11 VM verification covered a fresh installation, automatic service startup after reboot, and automatic recovery after each service process was terminated. A second installer invocation rejected the existing installation before either configuration file or service process changed.
+
 ### First release requirement for installation and startup
 
 The first release requires automated service installation, service startup and recovery, child helper startup, and creation and repair of the per-user toast shortcut. Complete the reboot and shortcut repair checks below before publishing the first release.
@@ -235,7 +297,7 @@ Configure the Windows Service Control Manager to start `GoScreenTime` automatica
 
 Create the Start menu shortcut with AppUserModelID `GoScreenTime.SessionHelper` for each child account. The installation or sign-in setup should verify the shortcut and repair it if it is missing or points to an outdated helper. Repeating the setup should keep a single shortcut. Verify the setup by rebooting, signing in as a child, and checking that a previously exhausted limit still applies without manually starting either program. Remove the test shortcut and verify that the setup restores it and that a warning toast appears.
 
-While the service or helper is unavailable, the current foreground-based enforcement cannot close an app. Automatic startup and recovery reduce that gap. Launch-time enforcement remains a separate feature.
+The installed helper still must start at child sign-in and reconnect when the observation service restarts. The broker-backed launch policy and optional close fallback are described under [executable launch control](#executable-launch-control).
 
 ### Update or diagnose an existing service
 
