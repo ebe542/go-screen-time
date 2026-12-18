@@ -10,6 +10,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
+	"github.com/ebe542/go-screen-time/internal/control"
 	"github.com/ebe542/go-screen-time/internal/managedapps"
 )
 
@@ -21,11 +22,24 @@ type launchPolicyProbeReply struct {
 	OK bool `json:"ok"`
 }
 
+type launchPolicyAppLimitUpdate struct {
+	ChildID          string `json:"child_id"`
+	AppID            string `json:"app_id"`
+	LimitMinutes     int64  `json:"limit_minutes"`
+	ExpectedRevision string `json:"expected_revision"`
+}
+
+type launchPolicyAppLimitReply struct {
+	Status string              `json:"status"`
+	Rules  *control.ChildRules `json:"rules,omitempty"`
+}
+
 type launchPolicyGrantsRequest struct {
-	Operation string                  `json:"operation"`
-	Grants    map[string][]string     `json:"grants"`
-	Close     *HelperLossCloseRequest `json:"close,omitempty"`
-	Restart   *HelperRestartRequest   `json:"restart,omitempty"`
+	Operation string                      `json:"operation"`
+	Grants    map[string][]string         `json:"grants"`
+	Close     *HelperLossCloseRequest     `json:"close,omitempty"`
+	Restart   *HelperRestartRequest       `json:"restart,omitempty"`
+	Update    *launchPolicyAppLimitUpdate `json:"update,omitempty"`
 }
 
 // HelperLossCloseRequest identifies the session and apps for a close attempt.
@@ -76,7 +90,7 @@ func (r *Receiver) serveLaunchPolicyOperation(
 	restartHelper func(context.Context, HelperRestartRequest) error,
 ) error {
 	return r.serveLaunchPolicyOperationWithRules(
-		ctx, readAuthenticated, apply, reportApplyError, closeApps, restartHelper, nil,
+		ctx, readAuthenticated, apply, reportApplyError, closeApps, restartHelper, nil, nil,
 	)
 }
 
@@ -88,6 +102,7 @@ func (r *Receiver) serveLaunchPolicyOperationWithRules(
 	closeApps func(context.Context, HelperLossCloseRequest) error,
 	restartHelper func(context.Context, HelperRestartRequest) error,
 	readRules func(context.Context) ([]managedapps.ChildProfile, error),
+	updateAppLimit func(context.Context, control.AppLimitUpdate) (control.ChildRules, error),
 ) error {
 	readCtx, cancelRead := context.WithTimeout(ctx, 5*time.Second)
 	payload, err := readAuthenticated(readCtx)
@@ -124,6 +139,30 @@ func (r *Receiver) serveLaunchPolicyOperationWithRules(
 		}
 
 		return errors.Join(err, writeFrame(replyCtx, r.conn, reply))
+	}
+
+	if request.Operation == "update_app_limit" {
+		reply := launchPolicyAppLimitReply{Status: "rules_unavailable"}
+
+		if updateAppLimit != nil && request.Update != nil {
+			updateCtx, cancelUpdate := context.WithTimeout(ctx, 5*time.Second)
+			rules, err := updateAppLimit(updateCtx, control.AppLimitUpdate(*request.Update))
+			cancelUpdate()
+
+			switch {
+			case err == nil:
+				reply.Status = "ok"
+				reply.Rules = &rules
+			case errors.Is(err, control.ErrChildRulesConflict):
+				reply.Status = "rules_conflict"
+			case errors.Is(err, control.ErrChildRulesNotFound):
+				reply.Status = "child_not_found"
+			}
+		}
+
+		replyCtx, cancelReply := context.WithTimeout(ctx, 5*time.Second)
+		defer cancelReply()
+		return writeFrame(replyCtx, r.conn, reply)
 	}
 
 	var applyErr error
@@ -307,6 +346,62 @@ func (s *Sender) sendHelperRestart(
 	}, "helper restart", verifyServer)
 }
 
+// SendLaunchPolicyAppLimitUpdate sends an app limit update to the verified broker.
+func (s *Sender) SendLaunchPolicyAppLimitUpdate(
+	ctx context.Context,
+	update control.AppLimitUpdate,
+) (control.ChildRules, error) {
+	return s.sendLaunchPolicyAppLimitUpdate(ctx, update, func() error {
+		return verifyServiceServer(s.ServerPID, func() (uint32, bool, error) {
+			return queryNamedServiceStatus(LaunchPolicyServiceName)
+		})
+	})
+}
+
+func (s *Sender) sendLaunchPolicyAppLimitUpdate(
+	ctx context.Context,
+	update control.AppLimitUpdate,
+	verifyServer func() error,
+) (control.ChildRules, error) {
+	if err := verifyServer(); err != nil {
+		return control.ChildRules{}, fmt.Errorf("verify launch policy broker: %w", err)
+	}
+
+	wireUpdate := launchPolicyAppLimitUpdate(update)
+	request := launchPolicyGrantsRequest{
+		Operation: "update_app_limit",
+		Update:    &wireUpdate,
+	}
+	if err := writeFrame(ctx, s.conn, request); err != nil {
+		return control.ChildRules{}, fmt.Errorf("write app limit update: %w", err)
+	}
+
+	payload, err := readFrame(ctx, s.conn)
+	if err != nil {
+		return control.ChildRules{}, fmt.Errorf("read app limit update reply: %w", err)
+	}
+	var reply launchPolicyAppLimitReply
+	if err := json.Unmarshal(payload, &reply); err != nil {
+		return control.ChildRules{}, fmt.Errorf("decode app limit update reply: %w", err)
+	}
+
+	switch reply.Status {
+	case "ok":
+		if reply.Rules == nil || reply.Rules.ChildID != update.ChildID || reply.Rules.Revision == "" {
+			return control.ChildRules{}, errors.New("broker returned invalid updated child rules")
+		}
+		return *reply.Rules, nil
+	case "rules_conflict":
+		return control.ChildRules{}, control.ErrChildRulesConflict
+	case "child_not_found":
+		return control.ChildRules{}, control.ErrChildRulesNotFound
+	case "rules_unavailable":
+		return control.ChildRules{}, errors.New("broker app limit update unavailable")
+	default:
+		return control.ChildRules{}, fmt.Errorf("unexpected app limit update status %q", reply.Status)
+	}
+}
+
 // ReadLaunchPolicyRules retrieves the imported profiles from the verified broker.
 func (s *Sender) ReadLaunchPolicyRules(ctx context.Context) ([]managedapps.ChildProfile, error) {
 	return s.readLaunchPolicyRules(ctx, func() error {
@@ -428,6 +523,7 @@ func ServeLaunchPolicyImports(
 	closeApps func(context.Context, HelperLossCloseRequest) error,
 	restartHelper func(context.Context, HelperRestartRequest) error,
 	readRules func(context.Context) ([]managedapps.ChildProfile, error),
+	updateLimit func(context.Context, control.AppLimitUpdate) (control.ChildRules, error),
 	report func(error),
 ) error {
 	if serviceSID == nil {
@@ -438,7 +534,7 @@ func ServeLaunchPolicyImports(
 		func(ctx context.Context, receiver *Receiver) ([]byte, error) {
 			return receiver.readLaunchPolicyFrame(ctx, serviceSID)
 		},
-		apply, closeApps, restartHelper, readRules, report,
+		apply, closeApps, restartHelper, readRules, updateLimit, report,
 	)
 }
 
@@ -452,7 +548,7 @@ func serveLaunchPolicyImportsWithReader(
 	report func(error),
 ) error {
 	return serveLaunchPolicyImportsWithRulesReader(
-		ctx, listener, readAuthenticated, apply, closeApps, restartHelper, nil, report,
+		ctx, listener, readAuthenticated, apply, closeApps, restartHelper, nil, nil, report,
 	)
 }
 
@@ -464,6 +560,7 @@ func serveLaunchPolicyImportsWithRulesReader(
 	closeApps func(context.Context, HelperLossCloseRequest) error,
 	restartHelper func(context.Context, HelperRestartRequest) error,
 	readRules func(context.Context) ([]managedapps.ChildProfile, error),
+	updateLimit func(context.Context, control.AppLimitUpdate) (control.ChildRules, error),
 	report func(error),
 ) error {
 	runCtx, cancel := context.WithCancel(ctx)
@@ -506,7 +603,7 @@ func serveLaunchPolicyImportsWithRulesReader(
 				func(ctx context.Context) ([]byte, error) {
 					return readAuthenticated(ctx, receiver)
 				},
-				applySerially, true, closeApps, restartHelper, readRules,
+				applySerially, true, closeApps, restartHelper, readRules, updateLimit,
 			)
 			_ = receiver.Close()
 			if err != nil && report != nil {

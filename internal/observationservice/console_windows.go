@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -29,6 +30,7 @@ type launchControlOptions struct {
 	closeOnHelperLoss   bool
 	restartOnHelperLoss bool
 	readBrokerRules     func(context.Context) ([]managedapps.ChildProfile, error)
+	updateBrokerLimit   func(context.Context, control.AppLimitUpdate) (control.ChildRules, error)
 }
 
 // RunWithReadiness starts the configured pipes and reports when they are open.
@@ -71,6 +73,19 @@ func RunWithLaunchBroker(
 			requestCtx, cancelRequest := context.WithTimeout(ctx, 5*time.Second)
 			defer cancelRequest()
 			return sender.ReadLaunchPolicyRules(requestCtx)
+		}
+		launch.updateBrokerLimit = func(ctx context.Context, update control.AppLimitUpdate) (control.ChildRules, error) {
+			dialCtx, cancelDial := context.WithTimeout(ctx, 5*time.Second)
+			sender, err := observationpipe.Dial(dialCtx, brokerPipe)
+			cancelDial()
+			if err != nil {
+				return control.ChildRules{}, fmt.Errorf("connect to launch policy broker: %w", err)
+			}
+			defer sender.Close()
+
+			requestCtx, cancelRequest := context.WithTimeout(ctx, 10*time.Second)
+			defer cancelRequest()
+			return sender.SendLaunchPolicyAppLimitUpdate(requestCtx, update)
 		}
 	}
 	return runWithParentPipe(
@@ -132,6 +147,44 @@ func loadActiveChildRules(
 		return nil, fmt.Errorf("apply saved app limits: %w", err)
 	}
 	return activeRules, nil
+}
+
+func newBrokerAppLimitUpdater(
+	ctx context.Context,
+	activeRules *control.ActiveChildRules,
+	send func(context.Context, control.AppLimitUpdate) (control.ChildRules, error),
+	read func(context.Context) ([]managedapps.ChildProfile, error),
+) func(control.AppLimitUpdate) (control.ChildRules, error) {
+	var mu sync.Mutex
+
+	return func(update control.AppLimitUpdate) (control.ChildRules, error) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		if err := ctx.Err(); err != nil {
+			return control.ChildRules{}, err
+		}
+
+		confirmed, sendErr := send(ctx, update)
+		profiles, readErr := read(ctx)
+		if readErr != nil {
+			return control.ChildRules{}, errors.Join(sendErr, fmt.Errorf("reload broker rules: %w", readErr))
+		}
+		if len(profiles) == 0 {
+			return control.ChildRules{}, errors.Join(sendErr, errors.New("broker returned no child profiles"))
+		}
+
+		registry, err := managedapps.NewRegistry(profiles)
+		if err != nil {
+			return control.ChildRules{}, errors.Join(sendErr, fmt.Errorf("validate broker rules: %w", err))
+		}
+		activeRules.ReplaceBrokerRegistry(registry)
+
+		if sendErr != nil {
+			return control.ChildRules{}, sendErr
+		}
+		return confirmed, nil
+	}
 }
 
 func runWithParentPipe(
@@ -356,6 +409,11 @@ func runWithParentPipe(
 		done <- serveObservations(runCtx)
 	}()
 	reports := newParentReports(location, store, activeRules, readBrokerRules != nil)
+	if readBrokerRules != nil && launch.updateBrokerLimit != nil {
+		reports = reports.WithAppLimitUpdates(newBrokerAppLimitUpdater(
+			runCtx, activeRules, launch.updateBrokerLimit, readBrokerRules,
+		))
+	}
 	go func() {
 		done <- serveParentPipe(runCtx, parentListener, parentLogin, reports)
 	}()

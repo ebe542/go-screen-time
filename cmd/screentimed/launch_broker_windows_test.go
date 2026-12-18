@@ -12,7 +12,9 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/ebe542/go-screen-time/internal/control"
 	"github.com/ebe542/go-screen-time/internal/managedapps"
 	"github.com/ebe542/go-screen-time/internal/observationpipe"
 	"github.com/ebe542/go-screen-time/internal/storage/sqlite"
@@ -72,14 +74,39 @@ func TestRunLaunchPolicyBrokerLoadsRuleDatabaseBeforeServing(t *testing.T) {
 			}, func(_ context.Context, signalReady func(), build func(map[string][]string) ([]byte, error),
 				_ func(context.Context, observationpipe.HelperLossCloseRequest) error,
 				_ func(context.Context, observationpipe.HelperRestartRequest) error,
-				readRules func(context.Context) ([]managedapps.ChildProfile, error)) error {
+				readRules func(context.Context) ([]managedapps.ChildProfile, error),
+				updateLimit func(context.Context, control.AppLimitUpdate) (control.ChildRules, error)) error {
 				served = true
-				if readRules == nil {
-					t.Fatal("SQLite broker did not provide a rules reader")
+				if readRules == nil || updateLimit == nil {
+					t.Fatal("SQLite broker did not provide both rule handlers")
 				}
 				got, err := readRules(context.Background())
 				if err != nil || !reflect.DeepEqual(got, profiles) {
-					t.Errorf("broker rules = %+v, error = %v, want the imported profiles", got, err)
+					t.Fatalf("broker rules = %+v, error = %v, want the imported profiles", got, err)
+				}
+				initial, err := managedapps.NewRegistry(got)
+				if err != nil {
+					t.Fatal(err)
+				}
+				before, err := control.NewActiveChildRules(initial, nil).ChildRules(child)
+				if err != nil {
+					t.Fatal(err)
+				}
+				updated, err := updateLimit(context.Background(), control.AppLimitUpdate{
+					ChildID: child, AppID: "writer", LimitMinutes: 20, ExpectedRevision: before.Revision,
+				})
+				if err != nil || updated.Revision == "" || updated.Revision == before.Revision {
+					t.Fatalf("update = %+v, error = %v, want updated rules with a new revision", updated, err)
+				}
+				latest, err := readRules(context.Background())
+				if err != nil || len(latest) != 1 || len(latest[0].Apps) != 1 ||
+					latest[0].Apps[0].Policy == nil || latest[0].Apps[0].Policy.AppLimit == nil ||
+					latest[0].Apps[0].Policy.AppLimit.Limit != 20*time.Minute {
+					t.Fatalf("broker rules after update = %+v, error = %v, want the twenty-minute limit", latest, err)
+				}
+				stored, err := sqlite.ReadRuleProfiles(rulesPath)
+				if err != nil || !reflect.DeepEqual(latest, stored) {
+					t.Fatalf("stored rules = %+v, error = %v, want the same profiles as read_rules", stored, err)
 				}
 				granted, err := build(map[string][]string{child: {"writer"}})
 				if err != nil || !bytes.Contains(granted, []byte(writer)) {
@@ -150,10 +177,11 @@ func TestRunLaunchPolicyBrokerLoadsConfigBeforeServing(t *testing.T) {
 			}, func(_ context.Context, signalReady func(), build func(map[string][]string) ([]byte, error),
 				_ func(context.Context, observationpipe.HelperLossCloseRequest) error,
 				_ func(context.Context, observationpipe.HelperRestartRequest) error,
-				readRules func(context.Context) ([]managedapps.ChildProfile, error)) error {
+				readRules func(context.Context) ([]managedapps.ChildProfile, error),
+				updateLimit func(context.Context, control.AppLimitUpdate) (control.ChildRules, error)) error {
 				served = true
-				if readRules != nil {
-					t.Error("JSON broker unexpectedly provided a rules reader")
+				if readRules != nil || updateLimit != nil {
+					t.Error("JSON broker unexpectedly provided a rule handler")
 				}
 				if ready {
 					t.Error("broker reported ready before entering the listener")

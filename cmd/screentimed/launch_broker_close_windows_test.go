@@ -11,6 +11,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
+	"github.com/ebe542/go-screen-time/internal/control"
 	"github.com/ebe542/go-screen-time/internal/managedapps"
 	"github.com/ebe542/go-screen-time/internal/observationpipe"
 )
@@ -71,6 +72,7 @@ func TestRunLaunchPolicyBrokerConfiguresHelperHandlers(t *testing.T) {
 					closeApps func(context.Context, observationpipe.HelperLossCloseRequest) error,
 					restart func(context.Context, observationpipe.HelperRestartRequest) error,
 					_ func(context.Context) ([]managedapps.ChildProfile, error),
+					_ func(context.Context, control.AppLimitUpdate) (control.ChildRules, error),
 				) error {
 					serves++
 					if (closeApps != nil) != tt.wantHandler {

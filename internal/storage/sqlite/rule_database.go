@@ -136,3 +136,43 @@ func (db *RuleDatabase) Profiles() ([]managedapps.ChildProfile, error) {
 	}
 	return profiles, nil
 }
+
+// ErrRuleSnapshotConflict indicates that the stored snapshot no longer matches.
+var ErrRuleSnapshotConflict = errors.New("rule snapshot has changed")
+
+// ReplaceProfiles replaces the imported snapshot if it still matches expected.
+func (db *RuleDatabase) ReplaceProfiles(expected, replacement []managedapps.ChildProfile) error {
+	if len(replacement) == 0 {
+		return errors.New("rule replacement requires at least one child profile")
+	}
+	if _, err := managedapps.NewRegistry(replacement); err != nil {
+		return fmt.Errorf("validate replacement profiles: %w", err)
+	}
+
+	currentJSON, err := json.Marshal(expected)
+	if err != nil {
+		return fmt.Errorf("encode expected profiles: %w", err)
+	}
+	replacementJSON, err := json.Marshal(replacement)
+	if err != nil {
+		return fmt.Errorf("encode replacement profiles: %w", err)
+	}
+
+	result, err := db.db.Exec(`
+		UPDATE rule_snapshot
+		SET profiles_json = ?
+		WHERE id = 1 AND profiles_json = ?
+	`, string(replacementJSON), string(currentJSON))
+	if err != nil {
+		return fmt.Errorf("replace rule snapshot: %w", err)
+	}
+
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check rule replacement result: %w", err)
+	}
+	if rows == 0 {
+		return ErrRuleSnapshotConflict
+	}
+	return nil
+}

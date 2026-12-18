@@ -148,6 +148,11 @@ func (r *ActiveChildRules) Registry() *managedapps.Registry {
 	return r.registry.Load()
 }
 
+// ReplaceBrokerRegistry publishes a validated registry loaded from the broker.
+func (r *ActiveChildRules) ReplaceBrokerRegistry(registry *managedapps.Registry) {
+	r.registry.Store(registry)
+}
+
 // ChildRules returns active rules for internal service use.
 func (r *ActiveChildRules) ChildRules(childID string) (ChildRules, error) {
 	return readChildRules(r.Registry().Profile, childID)

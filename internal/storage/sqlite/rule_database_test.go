@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"errors"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -9,6 +10,66 @@ import (
 	"github.com/ebe542/go-screen-time/internal/managedapps"
 	"github.com/ebe542/go-screen-time/internal/policy"
 )
+
+func TestRuleDatabaseReplacesProfilesOnlyFromCurrentSnapshot(t *testing.T) {
+	const child = "S-1-5-21-100-200-300-1001"
+	profilesWithLimit := func(limit time.Duration) []managedapps.ChildProfile {
+		return []managedapps.ChildProfile{
+			{SID: child, Apps: []managedapps.App{{
+				ID:              "game",
+				ExecutablePaths: []string{`C:\Games\game.exe`},
+				Policy:          &policy.AppAccessPolicy{AppLimit: &policy.AppDailyLimit{Limit: limit}},
+			}}},
+			{SID: "S-1-5-21-100-200-300-1002"},
+		}
+	}
+	path := filepath.Join(t.TempDir(), "rules.db")
+	open := func() *RuleDatabase {
+		t.Helper()
+		db, err := OpenRuleDatabase(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		return db
+	}
+	db := open()
+	if err := db.ImportProfiles(profilesWithLimit(10 * time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	other := open()
+	first, err := db.Profiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale, err := other.Profiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := profilesWithLimit(20 * time.Minute)
+	if err := db.ReplaceProfiles(first, want); err != nil {
+		t.Fatalf("replace current profiles: %v", err)
+	}
+	if err := other.ReplaceProfiles(stale, profilesWithLimit(30*time.Minute)); !errors.Is(err, ErrRuleSnapshotConflict) {
+		t.Fatalf("replace stale profiles: %v, want snapshot conflict", err)
+	}
+
+	invalid := []managedapps.ChildProfile{want[0], want[0]}
+	if err := db.ReplaceProfiles(want, invalid); err == nil {
+		t.Fatal("replacement accepted duplicate child SIDs")
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := open().Profiles()
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("profiles after reopen = %#v, error = %v, want %#v", got, err, want)
+	}
+}
 
 func TestRuleDatabaseImportsProfilesOnceAndPreservesThemOnReopen(t *testing.T) {
 	window := func(startHour, startMinute, endHour, endMinute int) policy.UsageWindow {

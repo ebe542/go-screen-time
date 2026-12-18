@@ -9,13 +9,16 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
 	"golang.org/x/sys/windows"
 
+	"github.com/ebe542/go-screen-time/internal/control"
 	"github.com/ebe542/go-screen-time/internal/managedapps"
 	"github.com/ebe542/go-screen-time/internal/observationpipe"
+	"github.com/ebe542/go-screen-time/internal/policy"
 	"github.com/ebe542/go-screen-time/internal/storage/sqlite"
 )
 
@@ -49,6 +52,7 @@ func runLaunchPolicyBroker(
 		func(context.Context, observationpipe.HelperLossCloseRequest) error,
 		func(context.Context, observationpipe.HelperRestartRequest) error,
 		func(context.Context) ([]managedapps.ChildProfile, error),
+		func(context.Context, control.AppLimitUpdate) (control.ChildRules, error),
 	) error,
 	startClose func(context.Context, string, string, string, []string) error,
 	startRestart func(context.Context, string, string, string, string) error,
@@ -91,7 +95,7 @@ func runLaunchPolicyBroker(
 		return fmt.Errorf("invalid exe_enforcement_mode %q", exeMode)
 	}
 
-	registry, profiles, err := loadLaunchBrokerRegistry(config)
+	registry, _, err := loadLaunchBrokerRegistry(config)
 	if err != nil {
 		return err
 	}
@@ -145,12 +149,30 @@ func runLaunchPolicyBroker(
 		}
 	}
 	var readRules func(context.Context) ([]managedapps.ChildProfile, error)
-	if profiles != nil {
-		readRules = func(context.Context) ([]managedapps.ChildProfile, error) {
-			return profiles, nil
+	var updateLimit func(context.Context, control.AppLimitUpdate) (control.ChildRules, error)
+
+	if config.RulesDB != "" {
+		db, err := sqlite.OpenRuleDatabase(config.RulesDB)
+		if err != nil {
+			return fmt.Errorf("open rules_db for updates: %w", err)
+		}
+		defer db.Close()
+
+		readRules = func(ctx context.Context) ([]managedapps.ChildProfile, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return db.Profiles()
+		}
+		updateLimit = func(ctx context.Context, update control.AppLimitUpdate) (control.ChildRules, error) {
+			if err := ctx.Err(); err != nil {
+				return control.ChildRules{}, err
+			}
+			return updateBrokerAppLimit(db, update)
 		}
 	}
-	return serve(ctx, ready, build, closeApps, restartHelper, readRules)
+
+	return serve(ctx, ready, build, closeApps, restartHelper, readRules, updateLimit)
 }
 
 func closeAppsAfterHelperLoss(
@@ -201,6 +223,62 @@ func loadLaunchBrokerConfig(configPath string) (launchBrokerConfig, error) {
 	}
 
 	return config, nil
+}
+
+func updateBrokerAppLimit(
+	db *sqlite.RuleDatabase,
+	update control.AppLimitUpdate,
+) (control.ChildRules, error) {
+	profiles, err := db.Profiles()
+	if err != nil {
+		return control.ChildRules{}, fmt.Errorf("read rule snapshot: %w", err)
+	}
+	registry, err := managedapps.NewRegistry(profiles)
+	if err != nil {
+		return control.ChildRules{}, fmt.Errorf("validate rule snapshot: %w", err)
+	}
+
+	current, err := control.NewActiveChildRules(registry, nil).ChildRules(update.ChildID)
+	if err != nil {
+		return control.ChildRules{}, err
+	}
+	limit, err := control.ValidateAppLimitUpdate(current, update)
+	if err != nil {
+		return control.ChildRules{}, err
+	}
+
+	next, err := registry.WithAppLimitOverrides([]policy.AppLimitOverride{{
+		ChildID: update.ChildID,
+		AppID:   update.AppID,
+		Limit:   limit,
+	}})
+	if err != nil {
+		return control.ChildRules{}, err
+	}
+	updated, err := control.NewActiveChildRules(next, nil).ChildRules(update.ChildID)
+	if err != nil {
+		return control.ChildRules{}, err
+	}
+
+	updatedProfile, ok := next.Profile(update.ChildID)
+	if !ok {
+		return control.ChildRules{}, control.ErrChildRulesNotFound
+	}
+	replacement := slices.Clone(profiles)
+	for i, profile := range replacement {
+		if profile.SID == update.ChildID {
+			replacement[i] = updatedProfile
+			break
+		}
+	}
+
+	if err := db.ReplaceProfiles(profiles, replacement); err != nil {
+		if errors.Is(err, sqlite.ErrRuleSnapshotConflict) {
+			return control.ChildRules{}, control.ErrChildRulesConflict
+		}
+		return control.ChildRules{}, fmt.Errorf("save app limit: %w", err)
+	}
+	return updated, nil
 }
 
 func loadLaunchBrokerRegistry(config launchBrokerConfig) (*managedapps.Registry, []managedapps.ChildProfile, error) {

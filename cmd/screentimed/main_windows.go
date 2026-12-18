@@ -13,6 +13,7 @@ import (
 
 	"golang.org/x/sys/windows/svc"
 
+	"github.com/ebe542/go-screen-time/internal/control"
 	"github.com/ebe542/go-screen-time/internal/managedapps"
 	"github.com/ebe542/go-screen-time/internal/observationpipe"
 	"github.com/ebe542/go-screen-time/internal/observationservice"
@@ -126,8 +127,9 @@ func main() {
 						closeApps func(context.Context, observationpipe.HelperLossCloseRequest) error,
 						restartHelper func(context.Context, observationpipe.HelperRestartRequest) error,
 						readRules func(context.Context) ([]managedapps.ChildProfile, error),
+						updateLimit func(context.Context, control.AppLimitUpdate) (control.ChildRules, error),
 					) error {
-						return serveLaunchBrokerImports(ctx, ready, *brokerJournal, build, closeApps, restartHelper, readRules)
+						return serveLaunchBrokerImports(ctx, ready, *brokerJournal, build, closeApps, restartHelper, readRules, updateLimit)
 					},
 					startWindowsHelperLossClose,
 					startWindowsHelperRestart,

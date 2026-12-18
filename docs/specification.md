@@ -607,7 +607,7 @@ The command validates the effective child app rules against the broker enrollmen
 
 A successful import reports `Rule migration complete.`. Running the command again with the same destination reports `rule database is already initialized` and exits with an error.
 
-Set `rules_db` in `broker.json` to the absolute path of the imported database to load the broker's child accounts, app IDs, and executable paths from SQLite. In this mode, the database supplies the enrollments and the `children` field can be omitted from `broker.json`. The Windows baseline and executable enforcement mode remain in `broker.json`. The broker opens the database read-only and refuses to start if the database is missing or has no imported profiles. The observation service continues to use its existing configuration.
+Set `rules_db` in `broker.json` to the absolute path of the imported database to load the broker's child accounts, app IDs, and executable paths from SQLite. In this mode, the database supplies the enrollments and the `children` field can be omitted from `broker.json`. The Windows baseline and executable enforcement mode remain in `broker.json`. The broker checks that the database exists and has imported profiles before opening it for updates.
 
 In a Windows 11 VM, the broker removed the `winver.exe` launch exception after the child exhausted the app budget. AppLocker recorded event `8004` for the next launch attempt with executable enforcement enabled. After an app bonus restored the exception, the child could launch `winver.exe` again.
 
@@ -615,9 +615,13 @@ In a Windows 11 VM, the broker removed the `winver.exe` launch exception after t
 
 Start the registered observation service with both `-enable-launch-broker` and `-use-broker-rules` to use the imported SQLite rules for time enforcement. At startup, the observation service verifies the broker over the protected named pipe, fetches the child profiles, and validates them before opening its listeners. A failed fetch or invalid profile set stops startup.
 
-The observation configuration still requires a `children` array, which can be empty in this mode. The service uses the broker profiles for child and app rules and continues to read parent access and bonus message settings from `profiles.json`. The usage database stores usage and bonus time. Existing app rules and app limit overrides in the usage database are skipped in this mode. Parents can read rules, view usage, and grant bonus time. Rule edits and app limit updates and resets are unavailable in this mode.
+The observation configuration still requires a `children` array, which can be empty in this mode. The service uses the broker profiles for child and app rules and continues to read parent access and bonus message settings from `profiles.json`. The usage database stores usage and bonus time. Existing app rules and app limit overrides in the usage database are skipped in this mode. Parents can read rules, view usage, grant bonus time, and change an app's time limit. Creating, editing, and deleting app rules and resetting app limits are unavailable in this mode.
 
 In a Windows 11 VM with AppLocker in AuditOnly mode, the observation service used a two-minute limit from the broker while its local configuration contained a one-minute limit for `winver.exe`. The service reported the app as blocked after two minutes of foreground use, and the broker removed the launch exception from the effective policy.
+
+Use the existing `-set-app-limit` command with the current revision from `-rules`. The broker saves the new limit in `rules.db`, and the observation service loads the updated rules without a restart. If the revision is stale, read the current rules before submitting a new change.
+
+In the Windows 11 VM, a parent lowered the `winver.exe` limit from two minutes to one minute after the child had already used the app for more than a minute. The helper closed the window, and the broker removed the launch exception from the effective audit policy. The one-minute limit and its revision were still present after both services restarted.
 
 ### Parent CLI setup and Windows smoke test
 

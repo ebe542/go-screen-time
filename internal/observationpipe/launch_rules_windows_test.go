@@ -10,8 +10,157 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ebe542/go-screen-time/internal/control"
 	"github.com/ebe542/go-screen-time/internal/managedapps"
 )
+
+func TestSendLaunchPolicyAppLimitUpdateVerifiesBrokerAndChecksReply(t *testing.T) {
+	const child = "S-1-5-21-100-200-300-1001"
+	request := control.AppLimitUpdate{
+		ChildID: child, AppID: "game", LimitMinutes: 20, ExpectedRevision: "before",
+	}
+	updated := control.ChildRules{ChildID: child, Revision: "after", Apps: []control.ChildAppRule{}}
+	verifyErr := errors.New("test broker identity mismatch")
+	for _, tt := range []struct {
+		name      string
+		verifyErr error
+		updateErr error
+	}{
+		{name: "accepted"},
+		{name: "revision conflict", updateErr: control.ErrChildRulesConflict},
+		{name: "unverified broker", verifyErr: verifyErr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			sender, receiver := connectTestPipe(t, ctx)
+			verified := false
+			verify := func() error {
+				verified = true
+				return tt.verifyErr
+			}
+			if tt.verifyErr != nil {
+				got, err := sender.sendLaunchPolicyAppLimitUpdate(ctx, request, verify)
+				if !verified || !errors.Is(err, tt.verifyErr) || !reflect.DeepEqual(got, control.ChildRules{}) {
+					t.Fatalf("verified = %t, rules = %+v, error = %v, want the verification error", verified, got, err)
+				}
+				readCtx, stop := context.WithTimeout(ctx, 200*time.Millisecond)
+				defer stop()
+				if payload, err := readFrame(readCtx, receiver.conn); err == nil || payload != nil {
+					t.Fatalf("unverified broker received %q, read error = %v", payload, err)
+				}
+				return
+			}
+
+			served := make(chan error, 1)
+			go func() {
+				err := receiver.serveLaunchPolicyOperationWithRules(ctx,
+					func(ctx context.Context) ([]byte, error) { return readFrame(ctx, receiver.conn) },
+					nil, true, nil, nil, nil,
+					func(_ context.Context, got control.AppLimitUpdate) (control.ChildRules, error) {
+						if got != request {
+							t.Errorf("update = %+v, want %+v", got, request)
+						}
+						return updated, tt.updateErr
+					})
+				_ = receiver.Close()
+				served <- err
+			}()
+
+			got, err := sender.sendLaunchPolicyAppLimitUpdate(ctx, request, verify)
+			select {
+			case err := <-served:
+				if err != nil {
+					t.Fatalf("broker could not send the update reply: %v", err)
+				}
+			case <-ctx.Done():
+				t.Fatal("broker did not finish handling the update request")
+			}
+			want := updated
+			if tt.updateErr != nil {
+				want = control.ChildRules{}
+			}
+			if !verified || !errors.Is(err, tt.updateErr) || !reflect.DeepEqual(got, want) {
+				t.Fatalf("verified = %t, rules = %+v, error = %v, want rules %+v and error %v",
+					verified, got, err, want, tt.updateErr)
+			}
+		})
+	}
+}
+
+func TestLaunchPolicyAppLimitUpdateRequiresAuthentication(t *testing.T) {
+	const child = "S-1-5-21-100-200-300-1001"
+	request := control.AppLimitUpdate{
+		ChildID: child, AppID: "game", LimitMinutes: 20, ExpectedRevision: "before",
+	}
+	payload := []byte(`{"operation":"update_app_limit","update":{"child_id":"` + child +
+		`","app_id":"game","limit_minutes":20,"expected_revision":"before"}}`)
+	limit := int64(20)
+	updated := control.ChildRules{
+		ChildID: child, Revision: "after",
+		Apps: []control.ChildAppRule{{ID: "game", ExecutablePaths: []string{`C:\Games\game.exe`},
+			Policy: &control.ChildAppPolicy{AppLimitMinutes: &limit}}},
+	}
+	authErr := errors.New("test client identity rejected")
+	for _, tt := range []struct {
+		name       string
+		authErr    error
+		updateErr  error
+		wantStatus string
+	}{
+		{name: "accepted", wantStatus: "ok"},
+		{name: "stale revision", updateErr: control.ErrChildRulesConflict, wantStatus: "rules_conflict"},
+		{name: "unauthenticated", authErr: authErr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			sender, receiver := connectTestPipe(t, ctx)
+			done := make(chan error, 1)
+			calls := 0
+			go func() {
+				err := receiver.serveLaunchPolicyOperationWithRules(ctx,
+					func(context.Context) ([]byte, error) { return payload, tt.authErr },
+					nil, true, nil, nil, nil,
+					func(_ context.Context, got control.AppLimitUpdate) (control.ChildRules, error) {
+						calls++
+						if got != request {
+							t.Errorf("update = %+v, want %+v", got, request)
+						}
+						return updated, tt.updateErr
+					})
+				_ = receiver.Close()
+				done <- err
+			}()
+			replyBytes, readErr := readFrame(ctx, sender.conn)
+			select {
+			case err := <-done:
+				if tt.authErr != nil {
+					if !errors.Is(err, tt.authErr) || calls != 0 || readErr == nil || replyBytes != nil {
+						t.Fatalf("server error = %v, calls = %d, reply = %q, read error = %v, want rejection before update", err, calls, replyBytes, readErr)
+					}
+					return
+				}
+				var reply struct {
+					Status string              `json:"status"`
+					Rules  *control.ChildRules `json:"rules"`
+				}
+				if readErr != nil || json.Unmarshal(replyBytes, &reply) != nil || reply.Status != tt.wantStatus || calls != 1 {
+					t.Fatalf("server error = %v, calls = %d, reply = %q, read error = %v, want %q", err, calls, replyBytes, readErr, tt.wantStatus)
+				}
+				if tt.updateErr == nil {
+					if err != nil || !reflect.DeepEqual(reply.Rules, &updated) {
+						t.Fatalf("server error = %v, reply = %q, want updated rules and revision", err, replyBytes)
+					}
+				} else if reply.Rules != nil {
+					t.Fatalf("conflict reply = %q, want no rules", replyBytes)
+				}
+			case <-ctx.Done():
+				t.Fatal("broker did not finish handling the app limit request")
+			}
+		})
+	}
+}
 
 func TestReadLaunchPolicyRulesVerifiesBrokerAndChecksReply(t *testing.T) {
 	const child = "S-1-5-21-100-200-300-1001"
@@ -124,7 +273,7 @@ func TestLaunchPolicyRulesShareImportListener(t *testing.T) {
 						return readFrame(ctx, receiver.conn)
 					},
 					func(context.Context, map[string][]string) error { return nil },
-					nil, nil, load, nil)
+					nil, nil, load, nil, nil)
 			}()
 
 			client, err := Dial(ctx, name)
@@ -217,7 +366,7 @@ func TestLaunchPolicyRulesDispatchRequiresAuthentication(t *testing.T) {
 					func(context.Context) ([]managedapps.ChildProfile, error) {
 						calls++
 						return profiles, nil
-					})
+					}, nil)
 				_ = receiver.Close()
 				done <- err
 			}()
