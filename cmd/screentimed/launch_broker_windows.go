@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/ebe542/go-screen-time/internal/managedapps"
 	"github.com/ebe542/go-screen-time/internal/observationpipe"
+	"github.com/ebe542/go-screen-time/internal/storage/sqlite"
 )
 
 type launchBrokerConfig struct {
@@ -23,6 +25,7 @@ type launchBrokerConfig struct {
 	Children               []launchBrokerChild `json:"children"`
 	CloseHelperPath        string              `json:"close_helper_path"`
 	RestartObservationPipe string              `json:"restart_observation_pipe"`
+	RulesDB                string              `json:"rules_db"`
 }
 
 type launchBrokerChild struct {
@@ -49,26 +52,10 @@ func runLaunchPolicyBroker(
 	startClose func(context.Context, string, string, string, []string) error,
 	startRestart func(context.Context, string, string, string, string) error,
 ) error {
-	if !filepath.IsAbs(configPath) {
-		return errors.New("launch broker requires an absolute config path")
-	}
-
-	file, err := os.Open(configPath)
+	config, err := loadLaunchBrokerConfig(configPath)
 	if err != nil {
-		return fmt.Errorf("open launch broker config: %w", err)
+		return err
 	}
-	defer file.Close()
-
-	var config launchBrokerConfig
-	decoder := json.NewDecoder(file)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&config); err != nil {
-		return fmt.Errorf("decode launch broker config: %w", err)
-	}
-	if err := decoder.Decode(new(json.RawMessage)); err != io.EOF {
-		return errors.New("launch broker config must contain exactly one JSON document")
-	}
-
 	if config.CloseHelperPath != "" {
 		if !filepath.IsAbs(config.CloseHelperPath) {
 			return errors.New("close_helper_path must be absolute")
@@ -103,36 +90,10 @@ func runLaunchPolicyBroker(
 		return fmt.Errorf("invalid exe_enforcement_mode %q", exeMode)
 	}
 
-	profiles := make([]managedapps.ChildProfile, 0, len(config.Children))
-	for _, child := range config.Children {
-		sid, err := windows.StringToSid(child.SID)
-		if err != nil || sid.String() != child.SID ||
-			!strings.HasPrefix(child.SID, "S-1-5-21-") ||
-			strings.Count(child.SID, "-") != 7 {
-			return fmt.Errorf("invalid child account SID %q", child.SID)
-		}
-
-		profile := managedapps.ChildProfile{SID: child.SID}
-		for _, app := range child.Apps {
-			if len(app.ExecutablePaths) == 0 {
-				return fmt.Errorf("app %q for child %q requires an executable path", app.ID, child.SID)
-			}
-			profile.Apps = append(profile.Apps, managedapps.App{
-				ID:              app.ID,
-				ExecutablePaths: app.ExecutablePaths,
-			})
-		}
-		profiles = append(profiles, profile)
-	}
-
-	registry, err := managedapps.NewRegistry(profiles)
+	registry, err := loadLaunchBrokerRegistry(config)
 	if err != nil {
-		return fmt.Errorf("load launch broker registry: %w", err)
+		return err
 	}
-	if _, err := managedapps.BuildLaunchPolicyXML(registry, config.Baseline); err != nil {
-		return fmt.Errorf("validate launch broker paths: %w", err)
-	}
-
 	var closeApps func(context.Context, observationpipe.HelperLossCloseRequest) error
 	if config.CloseHelperPath != "" {
 		closeApps = func(ctx context.Context, request observationpipe.HelperLossCloseRequest) error {
@@ -141,7 +102,32 @@ func runLaunchPolicyBroker(
 	}
 
 	build := func(grants map[string][]string) ([]byte, error) {
-		return managedapps.BuildGrantedLaunchPolicyXMLWithMode(registry, config.Baseline, grants, exeMode)
+		filtered := make(map[string][]string, len(grants))
+		for sid, requested := range grants {
+			profile, ok := registry.Profile(sid)
+			if !ok {
+				return nil, fmt.Errorf("unknown child SID %q", sid)
+			}
+
+			registered := make(map[string]bool, len(profile.Apps))
+			for _, app := range profile.Apps {
+				registered[app.ID] = true
+			}
+
+			approved := make([]string, 0, len(requested))
+			for _, id := range requested {
+				if !registered[id] {
+					log.Printf("ignoring unknown launch app ID %q for child %q", id, sid)
+					continue
+				}
+				approved = append(approved, id)
+			}
+			filtered[sid] = approved
+		}
+
+		return managedapps.BuildGrantedLaunchPolicyXMLWithMode(
+			registry, config.Baseline, filtered, exeMode,
+		)
 	}
 	var restartHelper func(context.Context, observationpipe.HelperRestartRequest) error
 	if config.RestartObservationPipe != "" {
@@ -184,4 +170,92 @@ func closeAppsAfterHelperLoss(
 	}
 
 	return start(ctx, helperPath, request.ChildSID, request.SessionID, paths)
+}
+
+func loadLaunchBrokerConfig(configPath string) (launchBrokerConfig, error) {
+	if !filepath.IsAbs(configPath) {
+		return launchBrokerConfig{}, errors.New("launch broker requires an absolute config path")
+	}
+
+	file, err := os.Open(configPath)
+	if err != nil {
+		return launchBrokerConfig{}, fmt.Errorf("open launch broker config: %w", err)
+	}
+	defer file.Close()
+
+	var config launchBrokerConfig
+	decoder := json.NewDecoder(file)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&config); err != nil {
+		return launchBrokerConfig{}, fmt.Errorf("decode launch broker config: %w", err)
+	}
+	if err := decoder.Decode(new(json.RawMessage)); err != io.EOF {
+		return launchBrokerConfig{}, errors.New("launch broker config must contain exactly one JSON document")
+	}
+
+	return config, nil
+}
+
+func loadLaunchBrokerRegistry(config launchBrokerConfig) (*managedapps.Registry, error) {
+	if config.RulesDB == "" {
+		return buildLaunchBrokerRegistry(config)
+	}
+	if !filepath.IsAbs(config.RulesDB) {
+		return nil, errors.New("rules_db must be absolute")
+	}
+
+	profiles, err := sqlite.ReadRuleProfiles(config.RulesDB)
+	if err != nil {
+		return nil, fmt.Errorf("read rules_db: %w", err)
+	}
+	if len(profiles) == 0 {
+		return nil, errors.New("rule database is not initialized")
+	}
+
+	config.Children = make([]launchBrokerChild, 0, len(profiles))
+	for _, profile := range profiles {
+		child := launchBrokerChild{SID: profile.SID}
+		for _, app := range profile.Apps {
+			child.Apps = append(child.Apps, launchBrokerApp{
+				ID:              app.ID,
+				ExecutablePaths: app.ExecutablePaths,
+			})
+		}
+		config.Children = append(config.Children, child)
+	}
+	return buildLaunchBrokerRegistry(config)
+}
+
+func buildLaunchBrokerRegistry(config launchBrokerConfig) (*managedapps.Registry, error) {
+	profiles := make([]managedapps.ChildProfile, 0, len(config.Children))
+	for _, child := range config.Children {
+		sid, err := windows.StringToSid(child.SID)
+		if err != nil || sid.String() != child.SID ||
+			!strings.HasPrefix(child.SID, "S-1-5-21-") ||
+			strings.Count(child.SID, "-") != 7 {
+			return nil, fmt.Errorf("invalid child account SID %q", child.SID)
+		}
+
+		profile := managedapps.ChildProfile{SID: child.SID}
+		for _, app := range child.Apps {
+			if len(app.ExecutablePaths) == 0 {
+				return nil, fmt.Errorf("app %q for child %q requires an executable path", app.ID, child.SID)
+			}
+			profile.Apps = append(profile.Apps, managedapps.App{
+				ID:              app.ID,
+				ExecutablePaths: app.ExecutablePaths,
+			})
+		}
+		profiles = append(profiles, profile)
+	}
+
+	registry, err := managedapps.NewRegistry(profiles)
+	if err != nil {
+		return nil, fmt.Errorf("load launch broker registry: %w", err)
+	}
+	if _, err := managedapps.BuildLaunchPolicyXML(registry, config.Baseline); err != nil {
+		return nil, fmt.Errorf("validate launch broker paths: %w", err)
+	}
+
+	return registry, nil
 }

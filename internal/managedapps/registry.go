@@ -127,6 +127,11 @@ func (r *Registry) BreakRules() map[string]policy.BreakRule {
 	return maps.Clone(r.breakRules)
 }
 
+// ChildSIDs returns the managed account SIDs in sorted order.
+func (r *Registry) ChildSIDs() []string {
+	return slices.Sorted(maps.Keys(r.profiles))
+}
+
 // Profile returns a copy of the active rules for the given child SID.
 func (r *Registry) Profile(sid string) (ChildProfile, bool) {
 	profile, found := r.profiles[sid]

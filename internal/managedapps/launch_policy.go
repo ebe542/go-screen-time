@@ -214,6 +214,38 @@ func (r *Registry) ResolveLaunchAppPaths(childSID string, appIDs []string) ([]st
 	return paths, nil
 }
 
+// ValidateLaunchAppEnrollment checks that an app uses exactly its registered executable paths.
+func (r *Registry) ValidateLaunchAppEnrollment(childSID, appID string, executablePaths []string) error {
+	registered, err := r.ResolveLaunchAppPaths(childSID, []string{appID})
+	if err != nil {
+		return err
+	}
+	if len(registered) == 0 || len(executablePaths) != len(registered) {
+		return fmt.Errorf("app %q for child %q requires the complete registered executable path list", appID, childSID)
+	}
+
+	remaining := make(map[string]struct{}, len(registered))
+	for _, path := range registered {
+		key, ok := executableKey(path)
+		if !ok {
+			return fmt.Errorf("invalid registered executable path %q for app %q", path, appID)
+		}
+		remaining[key] = struct{}{}
+	}
+
+	for _, path := range executablePaths {
+		key, ok := executableKey(path)
+		if !ok {
+			return fmt.Errorf("invalid executable path %q for app %q", path, appID)
+		}
+		if _, found := remaining[key]; !found {
+			return fmt.Errorf("unexpected or repeated executable path %q for app %q", path, appID)
+		}
+		delete(remaining, key)
+	}
+	return nil
+}
+
 // BuildGrantedLaunchPolicyXML builds an audit policy from a complete set of app grants.
 func BuildGrantedLaunchPolicyXML(
 	registry *Registry,

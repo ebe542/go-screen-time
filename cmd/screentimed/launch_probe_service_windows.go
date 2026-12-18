@@ -125,16 +125,14 @@ func checkLaunchGrantSmoke(
 		return fmt.Errorf("submit valid launch grants: %w", err)
 	}
 
-	err := send(ctx, map[string][]string{
-		childSID: {"go-screen-time-smoke-unregistered"},
-	})
+	err := send(ctx, map[string][]string{})
 	switch {
 	case errors.Is(err, observationpipe.ErrLaunchPolicyGrantsRejected):
 		return nil
 	case err != nil:
 		return fmt.Errorf("submit invalid launch grants: %w", err)
 	default:
-		return errors.New("broker accepted an unregistered smoke-test app")
+		return errors.New("broker accepted an incomplete smoke-test grant list")
 	}
 }
 

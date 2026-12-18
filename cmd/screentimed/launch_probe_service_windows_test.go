@@ -53,7 +53,7 @@ func TestLaunchGrantSmokeClientReadiness(t *testing.T) {
 			}
 			want := []map[string][]string{
 				{child: {"winver"}},
-				{child: {"go-screen-time-smoke-unregistered"}},
+				{},
 			}
 			if !reflect.DeepEqual(sent, want[:len(tt.results)]) {
 				t.Errorf("sent %v, want %v", sent, want[:len(tt.results)])

@@ -467,7 +467,7 @@ The registered `GoScreenTimePolicy` broker runs as `LocalSystem`. Its local pipe
 
 The broker configuration accepts `exe_enforcement_mode` with a value of `AuditOnly` or `Enabled`. Omitting the setting defaults to `AuditOnly`. The packaged-app collection uses `AuditOnly` in both modes. The broker reads the configuration at startup and applies the configured mode with the next successful grant request.
 
-The broker receives a complete list of approved app IDs for every managed child SID and resolves them against its own administrator-controlled configuration. An empty app list retains the Windows baseline for that child. A missing child, unknown child, or unknown app ID rejects the entire request before any Windows policy change.
+The broker receives a complete list of approved app IDs for every managed child SID and resolves them against its administrator-controlled configuration. For a known child, the broker logs and omits any app IDs absent from that child's broker configuration. It still applies the current grants for registered apps, including revocations. A list with no registered app IDs retains the Windows baseline for that child. A missing managed child or an unknown child SID rejects the entire request before any Windows policy change.
 
 The broker checks the local and effective AppLocker policies against its journal before opening the pipe. A first start without a journal requires empty local and effective policies. An import records the candidate as pending before modifying Windows. The broker acknowledges the request after verifying the effective policy and saving the confirmed state. On import failure it attempts to restore and verify the previous policy. A failed restoration or a failed journal confirmation after import blocks further imports in that process.
 
@@ -540,7 +540,7 @@ Start-Service -Name 'GoScreenTimePolicy' -ErrorAction Stop
 Start-Service -Name 'GoScreenTime' -ErrorAction Stop
 ```
 
-The test client reaches `Running` after the broker accepts the `winver` grant and explicitly rejects an unregistered app ID. Read the effective policy to confirm both collections are `AuditOnly` and the child's executable exceptions include `winver.exe`.
+The test client reaches `Running` after the broker accepts the `winver` grant and explicitly rejects an empty overall grant list that omits the managed child. Read the effective policy to confirm both collections are `AuditOnly` and the child's executable exceptions include `winver.exe`.
 
 ```powershell
 [xml]$effective = Get-AppLockerPolicy -Effective -Xml
@@ -590,6 +590,26 @@ Use SQLite as the sole source of active child profiles, shared daily budgets, br
 Keep the initial parent account SIDs and password verifier in administrator-controlled service configuration so the first parent can sign in. The format of that bootstrap configuration remains open. JSON smoke-test profiles can serve as optional input when setting up a test database. Startup should load the resulting SQLite rules so previously deleted apps stay deleted.
 
 When upgrading an existing installation, transfer the effective child and app rules, including active limit overrides, to SQLite once. Preserve the recorded usage. The current service still requires `-config` and loads the JSON base profile before the SQLite additions and overrides.
+
+### Import existing app rules into SQLite
+
+Run the migration from a Windows PowerShell console with read access to the existing configuration and usage database and write access to the destination. Use a separate destination path for the rule database.
+
+```powershell
+.\screentimed.exe migrate-rules `
+  -profiles 'C:\Path\To\profiles.json' `
+  -broker 'C:\Path\To\broker.json' `
+  -usage-db 'C:\Path\To\usage.db' `
+  -rules-db 'C:\Path\To\rules.db'
+```
+
+The command validates the effective child app rules against the broker enrollments before importing. The snapshot includes stored app rules and applied limit overrides. The source files are read-only during migration. The installed services continue using their existing configuration after the import.
+
+A successful import reports `Rule migration complete.`. Running the command again with the same destination reports `rule database is already initialized` and exits with an error.
+
+Set `rules_db` in `broker.json` to the absolute path of the imported database to load the broker's child accounts, app IDs, and executable paths from SQLite. In this mode, the database supplies the enrollments and the `children` field can be omitted from `broker.json`. The Windows baseline and executable enforcement mode remain in `broker.json`. The broker opens the database read-only and refuses to start if the database is missing or has no imported profiles. The observation service continues to use its existing configuration.
+
+In a Windows 11 VM, the broker removed the `winver.exe` launch exception after the child exhausted the app budget. AppLocker recorded event `8004` for the next launch attempt with executable enforcement enabled. After an app bonus restored the exception, the child could launch `winver.exe` again.
 
 ### Parent CLI setup and Windows smoke test
 

@@ -1,16 +1,93 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/ebe542/go-screen-time/internal/managedapps"
 	"github.com/ebe542/go-screen-time/internal/observationpipe"
+	"github.com/ebe542/go-screen-time/internal/storage/sqlite"
 )
+
+func TestRunLaunchPolicyBrokerLoadsRuleDatabaseBeforeServing(t *testing.T) {
+	const child = "S-1-5-21-100-200-300-1001"
+	const writer = `C:\School\writer.exe`
+	for _, state := range []string{"initialized", "empty snapshot", "missing file"} {
+		t.Run(state, func(t *testing.T) {
+			dir := t.TempDir()
+			rulesPath := filepath.Join(dir, "rules.db")
+			if state != "missing file" {
+				db, err := sqlite.OpenRuleDatabase(rulesPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if state == "initialized" {
+					err = db.ImportProfiles([]managedapps.ChildProfile{{
+						SID:  child,
+						Apps: []managedapps.App{{ID: "writer", ExecutablePaths: []string{writer}}},
+					}})
+				}
+				closeErr := db.Close()
+				if err != nil || closeErr != nil {
+					t.Fatalf("prepare rules: import = %v, close = %v", err, closeErr)
+				}
+			}
+
+			configPath := filepath.Join(dir, "broker.json")
+			config, err := json.Marshal(map[string]any{
+				"baseline": []string{`%WINDIR%\explorer.exe`},
+				"rules_db": rulesPath,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(configPath, config, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			serveErr := errors.New("test broker stopped")
+			served, ready := false, false
+			err = runLaunchPolicyBroker(context.Background(), configPath, func() {
+				ready = true
+			}, func(_ context.Context, signalReady func(), build func(map[string][]string) ([]byte, error),
+				_ func(context.Context, observationpipe.HelperLossCloseRequest) error,
+				_ func(context.Context, observationpipe.HelperRestartRequest) error) error {
+				served = true
+				granted, err := build(map[string][]string{child: {"writer"}})
+				if err != nil || !bytes.Contains(granted, []byte(writer)) {
+					t.Errorf("granted policy = %q, error = %v, want the stored writer path", granted, err)
+				}
+				revoked, err := build(map[string][]string{child: {}})
+				if err != nil || bytes.Contains(revoked, []byte(writer)) {
+					t.Errorf("revoked policy = %q, error = %v, want the baseline only", revoked, err)
+				}
+				signalReady()
+				return serveErr
+			}, nil, nil)
+
+			if state == "initialized" {
+				if !served || !ready || !errors.Is(err, serveErr) {
+					t.Fatalf("served = %t, ready = %t, error = %v, want the listener to run", served, ready, err)
+				}
+			} else if err == nil || served || ready {
+				t.Fatalf("served = %t, ready = %t, error = %v, want rejection before serving", served, ready, err)
+			}
+			if state == "missing file" {
+				if _, err := os.Stat(rulesPath); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("missing rule database must remain absent, stat error = %v", err)
+				}
+			}
+		})
+	}
+}
 
 func TestRunLaunchPolicyBrokerLoadsConfigBeforeServing(t *testing.T) {
 	const child = "S-1-5-21-100-200-300-1001"
@@ -80,9 +157,34 @@ func TestRunLaunchPolicyBrokerLoadsConfigBeforeServing(t *testing.T) {
 				if len(policy.Collections) != 2 || modes["Exe"] != tt.wantExeMode || modes["Appx"] != "AuditOnly" {
 					t.Errorf("collection modes = %v, want Exe %s and Appx AuditOnly", modes, tt.wantExeMode)
 				}
-				data, err = build(map[string][]string{child: {"unregistered"}})
-				if err == nil || len(data) != 0 {
-					t.Errorf("unregistered app produced %q, error = %v", data, err)
+				initial := data
+				var messages bytes.Buffer
+				originalLogger := log.Writer()
+				log.SetOutput(&messages)
+				t.Cleanup(func() { log.SetOutput(originalLogger) })
+
+				mixed, err := build(map[string][]string{child: {"writer", "unregistered"}})
+				if err != nil || !bytes.Equal(mixed, initial) {
+					t.Errorf("mixed grant list = %q, error = %v, want the registered writer grant only", mixed, err)
+				}
+				baselineOnly, err := build(map[string][]string{child: {}})
+				if err != nil || bytes.Contains(baselineOnly, []byte(`C:\School\writer.exe`)) {
+					t.Fatalf("baseline-only policy = %q, error = %v", baselineOnly, err)
+				}
+				revoked, err := build(map[string][]string{child: {"unregistered"}})
+				if err != nil || !bytes.Equal(revoked, baselineOnly) {
+					t.Errorf("updated grants = %q, error = %v, want no app grants after writer expires", revoked, err)
+				}
+				if !strings.Contains(messages.String(), "unregistered") || !strings.Contains(messages.String(), child) {
+					t.Errorf("broker log = %q, want the unknown app ID and its child SID", messages.String())
+				}
+				for _, grants := range []map[string][]string{
+					{},
+					{child: {"writer"}, "S-1-5-21-100-200-300-1002": {"writer"}},
+				} {
+					if policy, err := build(grants); err == nil || len(policy) != 0 {
+						t.Errorf("grants %v produced policy %q, error = %v, want rejection", grants, policy, err)
+					}
 				}
 				signalReady()
 				return serveErr

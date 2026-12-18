@@ -20,6 +20,24 @@ import (
 const windowsServiceName = "GoScreenTime"
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "migrate-rules" {
+		isService, err := svc.IsWindowsService()
+		if err != nil {
+			log.Fatalf("detect Windows service mode: %v", err)
+		}
+		if isService {
+			log.Fatal("migrate-rules must be run from a console")
+		}
+		if err := runRuleMigrationCommand(os.Args[2:], migrateLegacyRules); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return
+			}
+			log.Fatal(err)
+		}
+		log.Print("Rule migration complete.")
+		return
+	}
+
 	configPath := flag.String("config", "", "path to the child profile JSON file")
 	dbPath := flag.String("db", "", "path to the SQLite usage database")
 	pipeName := flag.String("pipe", `\\.\pipe\go-screen-time-observations`, "local observation pipe")

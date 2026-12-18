@@ -32,30 +32,7 @@ func (l *Ledger) SaveAppLimitOverride(childID, appID string, limit time.Duration
 
 // AppLimitOverrides returns the saved limits ordered by child ID and app ID.
 func (l *Ledger) AppLimitOverrides() ([]policy.AppLimitOverride, error) {
-	rows, err := l.db.Query(`
-		SELECT child_id, app_id, limit_ns
-		FROM app_limit_overrides
-		ORDER BY child_id, app_id
-	`)
-	if err != nil {
-		return nil, fmt.Errorf("query app limit overrides: %w", err)
-	}
-	defer rows.Close()
-
-	var result []policy.AppLimitOverride
-	for rows.Next() {
-		var entry policy.AppLimitOverride
-		var limitNS int64
-		if err := rows.Scan(&entry.ChildID, &entry.AppID, &limitNS); err != nil {
-			return nil, fmt.Errorf("read app limit override: %w", err)
-		}
-		entry.Limit = time.Duration(limitNS)
-		result = append(result, entry)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("read app limit overrides: %w", err)
-	}
-	return result, nil
+	return readAppLimitOverrides(l.db)
 }
 
 // DeleteAppLimitOverride removes the override for one child and app.

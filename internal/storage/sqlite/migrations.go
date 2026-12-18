@@ -15,6 +15,10 @@ import (
 var migrationFiles embed.FS
 
 func applyMigrations(tx *sql.Tx) error {
+	return applyMigrationSet(tx, "")
+}
+
+func applyMigrationSet(tx *sql.Tx, prefix string) error {
 	if _, err := tx.Exec(`
 		CREATE TABLE IF NOT EXISTS schema_migrations (
 			version INTEGER PRIMARY KEY
@@ -23,15 +27,16 @@ func applyMigrations(tx *sql.Tx) error {
 		return fmt.Errorf("create migration history: %w", err)
 	}
 
-	files, err := fs.Glob(migrationFiles, "migrations/*.sql")
+	files, err := fs.Glob(migrationFiles, "migrations/"+prefix+"[0-9]*.sql")
 	if err != nil {
 		return fmt.Errorf("list embedded migrations: %w", err)
 	}
 
 	previousVersion := 0
 	for _, filename := range files {
-		prefix, _, ok := strings.Cut(path.Base(filename), "_")
-		version, err := strconv.Atoi(prefix)
+		name := strings.TrimPrefix(path.Base(filename), prefix)
+		versionText, _, ok := strings.Cut(name, "_")
+		version, err := strconv.Atoi(versionText)
 		if !ok || err != nil || version <= previousVersion {
 			return fmt.Errorf("invalid migration order or filename %q", filename)
 		}

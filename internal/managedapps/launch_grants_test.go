@@ -6,6 +6,47 @@ import (
 	"testing"
 )
 
+func TestValidateLaunchAppEnrollment(t *testing.T) {
+	const child = "S-1-5-21-100-200-300-1001"
+	const otherChild = "S-1-5-21-100-200-300-1002"
+	const writer = `C:\School\writer.exe`
+	const helper = `C:\School\writer-helper.exe`
+	registry, err := NewRegistry([]ChildProfile{
+		{SID: child, Apps: []App{{ID: "writer", ExecutablePaths: []string{writer, helper}}}},
+		{SID: otherChild},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tt := range []struct {
+		name  string
+		sid   string
+		id    string
+		paths []string
+		valid bool
+	}{
+		{name: "exact paths", sid: child, id: "writer", paths: []string{writer, helper}, valid: true},
+		{name: "same paths in different order and casing", sid: child, id: "writer",
+			paths: []string{"c:/school/WRITER-HELPER.exe", "c:/school/writer.exe"}, valid: true},
+		{name: "missing enrolled path", sid: child, id: "writer", paths: []string{writer}},
+		{name: "additional executable path", sid: child, id: "writer", paths: []string{writer, helper, `C:\School\other.exe`}},
+		{name: "different path for known app", sid: child, id: "writer", paths: []string{writer, `C:\Other\writer-helper.exe`}},
+		{name: "duplicate path", sid: child, id: "writer", paths: []string{writer, writer}},
+		{name: "relative executable path", sid: child, id: "writer", paths: []string{writer, "writer-helper.exe"}},
+		{name: "unknown app", sid: child, id: "unknown", paths: []string{writer, helper}},
+		{name: "app enrolled for another child", sid: otherChild, id: "writer", paths: []string{writer, helper}},
+		{name: "unknown child", sid: "S-1-5-21-100-200-300-1003", id: "writer", paths: []string{writer, helper}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := registry.ValidateLaunchAppEnrollment(tt.sid, tt.id, tt.paths)
+			if (err == nil) != tt.valid {
+				t.Errorf("validate launch app enrollment = %v, want valid = %t", err, tt.valid)
+			}
+		})
+	}
+}
+
 func TestResolveLaunchAppPaths(t *testing.T) {
 	const child = "S-1-5-21-100-200-300-1001"
 	const otherChild = "S-1-5-21-100-200-300-1002"
