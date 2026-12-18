@@ -13,6 +13,7 @@ import (
 
 	"golang.org/x/sys/windows/svc"
 
+	"github.com/ebe542/go-screen-time/internal/managedapps"
 	"github.com/ebe542/go-screen-time/internal/observationpipe"
 	"github.com/ebe542/go-screen-time/internal/observationservice"
 )
@@ -58,7 +59,12 @@ func main() {
 		"restart the monitoring helper after it disconnects",
 	)
 	serviceLog := flag.String("service-log", "", "write service diagnostics to this file")
+	useBrokerRules := flag.Bool("use-broker-rules", false, "load child rules from the launch policy broker")
 	flag.Parse()
+
+	if err := validateBrokerRulesMode(*useBrokerRules, *enableLaunchBroker); err != nil {
+		log.Fatal(err)
+	}
 
 	if *serviceLog != "" {
 		if !filepath.IsAbs(*serviceLog) {
@@ -119,8 +125,9 @@ func main() {
 						build func(map[string][]string) ([]byte, error),
 						closeApps func(context.Context, observationpipe.HelperLossCloseRequest) error,
 						restartHelper func(context.Context, observationpipe.HelperRestartRequest) error,
+						readRules func(context.Context) ([]managedapps.ChildProfile, error),
 					) error {
-						return serveLaunchBrokerImports(ctx, ready, *brokerJournal, build, closeApps, restartHelper)
+						return serveLaunchBrokerImports(ctx, ready, *brokerJournal, build, closeApps, restartHelper, readRules)
 					},
 					startWindowsHelperLossClose,
 					startWindowsHelperRestart,
@@ -185,7 +192,7 @@ func main() {
 				if *enableLaunchBroker {
 					return observationservice.RunWithLaunchBroker(
 						ctx, *configPath, *dbPath, *pipeName, launchPolicyProbePipe, *enableHelperLossClose,
-						*enableHelperRestart, time.Local, logReport, ready,
+						*enableHelperRestart, *useBrokerRules, time.Local, logReport, ready,
 					)
 				}
 				return observationservice.RunWithReadiness(
@@ -227,4 +234,11 @@ func logReport(report observationservice.Report) {
 		log.Printf("connection %d: %s %q", report.ConnectionID,
 			report.Decision, report.Observation.ExecutablePath)
 	}
+}
+
+func validateBrokerRulesMode(useBrokerRules, enableLaunchBroker bool) error {
+	if useBrokerRules && !enableLaunchBroker {
+		return errors.New("-use-broker-rules requires -enable-launch-broker")
+	}
+	return nil
 }

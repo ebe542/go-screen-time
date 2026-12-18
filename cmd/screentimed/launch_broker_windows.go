@@ -48,6 +48,7 @@ func runLaunchPolicyBroker(
 		func(map[string][]string) ([]byte, error),
 		func(context.Context, observationpipe.HelperLossCloseRequest) error,
 		func(context.Context, observationpipe.HelperRestartRequest) error,
+		func(context.Context) ([]managedapps.ChildProfile, error),
 	) error,
 	startClose func(context.Context, string, string, string, []string) error,
 	startRestart func(context.Context, string, string, string, string) error,
@@ -90,7 +91,7 @@ func runLaunchPolicyBroker(
 		return fmt.Errorf("invalid exe_enforcement_mode %q", exeMode)
 	}
 
-	registry, err := loadLaunchBrokerRegistry(config)
+	registry, profiles, err := loadLaunchBrokerRegistry(config)
 	if err != nil {
 		return err
 	}
@@ -143,7 +144,13 @@ func runLaunchPolicyBroker(
 				request.SessionID, config.RestartObservationPipe)
 		}
 	}
-	return serve(ctx, ready, build, closeApps, restartHelper)
+	var readRules func(context.Context) ([]managedapps.ChildProfile, error)
+	if profiles != nil {
+		readRules = func(context.Context) ([]managedapps.ChildProfile, error) {
+			return profiles, nil
+		}
+	}
+	return serve(ctx, ready, build, closeApps, restartHelper, readRules)
 }
 
 func closeAppsAfterHelperLoss(
@@ -196,20 +203,21 @@ func loadLaunchBrokerConfig(configPath string) (launchBrokerConfig, error) {
 	return config, nil
 }
 
-func loadLaunchBrokerRegistry(config launchBrokerConfig) (*managedapps.Registry, error) {
+func loadLaunchBrokerRegistry(config launchBrokerConfig) (*managedapps.Registry, []managedapps.ChildProfile, error) {
 	if config.RulesDB == "" {
-		return buildLaunchBrokerRegistry(config)
+		registry, err := buildLaunchBrokerRegistry(config)
+		return registry, nil, err
 	}
 	if !filepath.IsAbs(config.RulesDB) {
-		return nil, errors.New("rules_db must be absolute")
+		return nil, nil, errors.New("rules_db must be absolute")
 	}
 
 	profiles, err := sqlite.ReadRuleProfiles(config.RulesDB)
 	if err != nil {
-		return nil, fmt.Errorf("read rules_db: %w", err)
+		return nil, nil, fmt.Errorf("read rules_db: %w", err)
 	}
 	if len(profiles) == 0 {
-		return nil, errors.New("rule database is not initialized")
+		return nil, nil, errors.New("rule database is not initialized")
 	}
 
 	config.Children = make([]launchBrokerChild, 0, len(profiles))
@@ -223,7 +231,11 @@ func loadLaunchBrokerRegistry(config launchBrokerConfig) (*managedapps.Registry,
 		}
 		config.Children = append(config.Children, child)
 	}
-	return buildLaunchBrokerRegistry(config)
+	registry, err := buildLaunchBrokerRegistry(config)
+	if err != nil {
+		return nil, nil, err
+	}
+	return registry, profiles, nil
 }
 
 func buildLaunchBrokerRegistry(config launchBrokerConfig) (*managedapps.Registry, error) {

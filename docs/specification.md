@@ -611,6 +611,14 @@ Set `rules_db` in `broker.json` to the absolute path of the imported database to
 
 In a Windows 11 VM, the broker removed the `winver.exe` launch exception after the child exhausted the app budget. AppLocker recorded event `8004` for the next launch attempt with executable enforcement enabled. After an app bonus restored the exception, the child could launch `winver.exe` again.
 
+### Load observation rules from the broker
+
+Start the registered observation service with both `-enable-launch-broker` and `-use-broker-rules` to use the imported SQLite rules for time enforcement. At startup, the observation service verifies the broker over the protected named pipe, fetches the child profiles, and validates them before opening its listeners. A failed fetch or invalid profile set stops startup.
+
+The observation configuration still requires a `children` array, which can be empty in this mode. The service uses the broker profiles for child and app rules and continues to read parent access and bonus message settings from `profiles.json`. The usage database stores usage and bonus time. Existing app rules and app limit overrides in the usage database are skipped in this mode. Parents can read rules, view usage, and grant bonus time. Rule edits and app limit updates and resets are unavailable in this mode.
+
+In a Windows 11 VM with AppLocker in AuditOnly mode, the observation service used a two-minute limit from the broker while its local configuration contained a one-minute limit for `winver.exe`. The service reported the app as blocked after two minutes of foreground use, and the broker removed the launch exception from the effective policy.
+
 ### Parent CLI setup and Windows smoke test
 
 Under the parent Windows account, run `whoami.exe /user` in PowerShell to find the account SID, then run `go run ./cmd/screentime-parent hash-password` from the project directory. Enter the password twice. The command prints the Argon2id verifier to standard output.

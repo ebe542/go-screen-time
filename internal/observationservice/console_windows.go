@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -27,6 +28,7 @@ type launchControlOptions struct {
 	brokerPipe          string
 	closeOnHelperLoss   bool
 	restartOnHelperLoss bool
+	readBrokerRules     func(context.Context) ([]managedapps.ChildProfile, error)
 }
 
 // RunWithReadiness starts the configured pipes and reports when they are open.
@@ -45,19 +47,35 @@ func RunWithReadiness(
 func RunWithLaunchBroker(
 	ctx context.Context,
 	configPath, dbPath, pipeName, brokerPipe string,
-	closeOnHelperLoss, restartOnHelperLoss bool,
+	closeOnHelperLoss, restartOnHelperLoss, useBrokerRules bool,
 	location *time.Location,
 	report func(Report),
 	ready func(),
 ) error {
+	launch := &launchControlOptions{
+		brokerPipe:          brokerPipe,
+		interval:            5 * time.Second,
+		closeOnHelperLoss:   closeOnHelperLoss,
+		restartOnHelperLoss: restartOnHelperLoss,
+	}
+	if useBrokerRules {
+		launch.readBrokerRules = func(ctx context.Context) ([]managedapps.ChildProfile, error) {
+			dialCtx, cancelDial := context.WithTimeout(ctx, 5*time.Second)
+			sender, err := observationpipe.Dial(dialCtx, brokerPipe)
+			cancelDial()
+			if err != nil {
+				return nil, fmt.Errorf("connect to launch policy broker: %w", err)
+			}
+			defer sender.Close()
+
+			requestCtx, cancelRequest := context.WithTimeout(ctx, 5*time.Second)
+			defer cancelRequest()
+			return sender.ReadLaunchPolicyRules(requestCtx)
+		}
+	}
 	return runWithParentPipe(
 		ctx, configPath, dbPath, pipeName, pipeName+"-parent", location, report, ready,
-		&launchControlOptions{
-			brokerPipe:          brokerPipe,
-			interval:            5 * time.Second,
-			closeOnHelperLoss:   closeOnHelperLoss,
-			restartOnHelperLoss: restartOnHelperLoss,
-		},
+		launch,
 	)
 }
 
@@ -69,6 +87,51 @@ func RunWithParentPipe(
 	ready func(),
 ) error {
 	return runWithParentPipe(ctx, configPath, dbPath, pipeName, parentPipeName, location, report, ready, nil)
+}
+
+func loadActiveChildRules(
+	ctx context.Context,
+	registry *managedapps.Registry,
+	store *sqlite.Ledger,
+	readBrokerRules func(context.Context) ([]managedapps.ChildProfile, error),
+) (*control.ActiveChildRules, error) {
+	if readBrokerRules != nil {
+		profiles, err := readBrokerRules(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("load broker rules: %w", err)
+		}
+		if len(profiles) == 0 {
+			return nil, fmt.Errorf("broker returned no child profiles")
+		}
+
+		brokerRegistry, err := managedapps.NewRegistry(profiles)
+		if err != nil {
+			return nil, fmt.Errorf("validate broker rules: %w", err)
+		}
+		return control.NewActiveChildRules(brokerRegistry, nil), nil
+	}
+
+	storedApps, err := store.AppRules()
+	if err != nil {
+		return nil, fmt.Errorf("load saved app rules: %w", err)
+	}
+	registry, err = control.LoadStoredChildAppRules(registry, storedApps)
+	if err != nil {
+		return nil, fmt.Errorf("apply saved app rules: %w", err)
+	}
+
+	overrides, err := store.AppLimitOverrides()
+	if err != nil {
+		return nil, fmt.Errorf("load saved app limits: %w", err)
+	}
+	activeRules, err := control.NewActiveChildRulesWithOverrides(
+		registry, overrides, store.SaveAppLimitOverride, store.DeleteAppLimitOverride,
+		storedApps...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("apply saved app limits: %w", err)
+	}
+	return activeRules, nil
 }
 
 func runWithParentPipe(
@@ -92,6 +155,14 @@ func runWithParentPipe(
 		return fmt.Errorf("close child profiles: %w", closeErr)
 	}
 
+	var readBrokerRules func(context.Context) ([]managedapps.ChildProfile, error)
+	if launch != nil {
+		readBrokerRules = launch.readBrokerRules
+	}
+	if readBrokerRules != nil {
+		settings.Children = nil
+	}
+
 	registry, parentLogin, err := buildServiceConfig(settings)
 	if err != nil {
 		return fmt.Errorf("load child profiles: %w", err)
@@ -103,25 +174,18 @@ func runWithParentPipe(
 	}
 	defer store.Close()
 
-	storedApps, err := store.AppRules()
+	activeRules, err := loadActiveChildRules(ctx, registry, store, readBrokerRules)
 	if err != nil {
-		return fmt.Errorf("load saved app rules: %w", err)
+		return err
 	}
-	registry, err = control.LoadStoredChildAppRules(registry, storedApps)
-	if err != nil {
-		return fmt.Errorf("apply saved app rules: %w", err)
-	}
-
-	overrides, err := store.AppLimitOverrides()
-	if err != nil {
-		return fmt.Errorf("load saved app limits: %w", err)
-	}
-	activeRules, err := control.NewActiveChildRulesWithOverrides(
-		registry, overrides, store.SaveAppLimitOverride, store.DeleteAppLimitOverride,
-		storedApps...,
-	)
-	if err != nil {
-		return fmt.Errorf("apply saved app limits: %w", err)
+	if readBrokerRules != nil && parentLogin != nil {
+		for _, parentSID := range parentLogin.AllowedSIDs() {
+			for _, childSID := range activeRules.Registry().ChildSIDs() {
+				if strings.EqualFold(parentSID, childSID) {
+					return fmt.Errorf("a child account cannot have parent access")
+				}
+			}
+		}
 	}
 	controller, err := control.NewControllerWithActiveRules(activeRules, store, maximumObservationGap)
 	if err != nil {
@@ -291,10 +355,32 @@ func runWithParentPipe(
 	go func() {
 		done <- serveObservations(runCtx)
 	}()
+	reports := newParentReports(location, store, activeRules, readBrokerRules != nil)
+	go func() {
+		done <- serveParentPipe(runCtx, parentListener, parentLogin, reports)
+	}()
+
+	err = <-done
+	cancel()
+	<-done
+	return err
+}
+
+func newParentReports(
+	location *time.Location,
+	store *sqlite.Ledger,
+	activeRules *control.ActiveChildRules,
+	useBrokerRules bool,
+) control.ParentUsageReports {
 	reports := control.NewParentUsageReports(location, store.DailyUsage, store.WeeklyUsage).
 		WithChildProfiles(func(sid string) (managedapps.ChildProfile, bool) {
 			return activeRules.Registry().Profile(sid)
 		}).
+		WithBonusGrants(store.GrantBonus)
+	if useBrokerRules {
+		return reports
+	}
+	return reports.
 		WithAppLimitUpdates(activeRules.UpdateAppLimit).
 		WithAppLimitResets(activeRules.ResetAppLimit).
 		WithChildAppRuleCreation(
@@ -306,16 +392,7 @@ func runWithParentPipe(
 		}).
 		WithChildAppRuleEditing(func(request control.ChildAppRuleEdit) (control.ChildRules, error) {
 			return activeRules.EditChildAppRule(request, store.UpdateAppRule)
-		}).
-		WithBonusGrants(store.GrantBonus)
-	go func() {
-		done <- serveParentPipe(runCtx, parentListener, parentLogin, reports)
-	}()
-
-	err = <-done
-	cancel()
-	<-done
-	return err
+		})
 }
 
 // RunConsole loads the child profiles and starts the local observation service.

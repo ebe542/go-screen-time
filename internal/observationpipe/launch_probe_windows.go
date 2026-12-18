@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/ebe542/go-screen-time/internal/managedapps"
 )
 
 type launchPolicyProbeRequest struct {
@@ -73,6 +75,20 @@ func (r *Receiver) serveLaunchPolicyOperation(
 	closeApps func(context.Context, HelperLossCloseRequest) error,
 	restartHelper func(context.Context, HelperRestartRequest) error,
 ) error {
+	return r.serveLaunchPolicyOperationWithRules(
+		ctx, readAuthenticated, apply, reportApplyError, closeApps, restartHelper, nil,
+	)
+}
+
+func (r *Receiver) serveLaunchPolicyOperationWithRules(
+	ctx context.Context,
+	readAuthenticated func(context.Context) ([]byte, error),
+	apply func(context.Context, map[string][]string) error,
+	reportApplyError bool,
+	closeApps func(context.Context, HelperLossCloseRequest) error,
+	restartHelper func(context.Context, HelperRestartRequest) error,
+	readRules func(context.Context) ([]managedapps.ChildProfile, error),
+) error {
 	readCtx, cancelRead := context.WithTimeout(ctx, 5*time.Second)
 	payload, err := readAuthenticated(readCtx)
 	cancelRead()
@@ -83,6 +99,31 @@ func (r *Receiver) serveLaunchPolicyOperation(
 	var request launchPolicyGrantsRequest
 	if err := json.Unmarshal(payload, &request); err != nil {
 		return fmt.Errorf("decode launch policy request: %w", err)
+	}
+
+	if request.Operation == "read_rules" {
+		if readRules == nil {
+			return errors.New("launch policy rules handler is unavailable")
+		}
+
+		rulesCtx, cancelRules := context.WithTimeout(ctx, 5*time.Second)
+		profiles, err := readRules(rulesCtx)
+		cancelRules()
+
+		replyCtx, cancelReply := context.WithTimeout(ctx, 5*time.Second)
+		defer cancelReply()
+
+		reply := struct {
+			OK       bool                       `json:"ok"`
+			Profiles []managedapps.ChildProfile `json:"profiles,omitempty"`
+		}{
+			OK: err == nil,
+		}
+		if err == nil {
+			reply.Profiles = profiles
+		}
+
+		return errors.Join(err, writeFrame(replyCtx, r.conn, reply))
 	}
 
 	var applyErr error
@@ -266,6 +307,52 @@ func (s *Sender) sendHelperRestart(
 	}, "helper restart", verifyServer)
 }
 
+// ReadLaunchPolicyRules retrieves the imported profiles from the verified broker.
+func (s *Sender) ReadLaunchPolicyRules(ctx context.Context) ([]managedapps.ChildProfile, error) {
+	return s.readLaunchPolicyRules(ctx, func() error {
+		return verifyServiceServer(s.ServerPID, func() (uint32, bool, error) {
+			return queryNamedServiceStatus(LaunchPolicyServiceName)
+		})
+	})
+}
+
+func (s *Sender) readLaunchPolicyRules(
+	ctx context.Context,
+	verifyServer func() error,
+) ([]managedapps.ChildProfile, error) {
+	if err := verifyServer(); err != nil {
+		return nil, fmt.Errorf("verify launch policy broker: %w", err)
+	}
+
+	request := launchPolicyProbeRequest{Operation: "read_rules"}
+	if err := writeFrame(ctx, s.conn, request); err != nil {
+		return nil, fmt.Errorf("write rules request: %w", err)
+	}
+
+	payload, err := readFrame(ctx, s.conn)
+	if err != nil {
+		return nil, fmt.Errorf("read rules reply: %w", err)
+	}
+
+	var reply struct {
+		OK       *bool                      `json:"ok"`
+		Profiles []managedapps.ChildProfile `json:"profiles"`
+	}
+	if err := json.Unmarshal(payload, &reply); err != nil {
+		return nil, fmt.Errorf("decode rules reply: %w", err)
+	}
+	if reply.OK == nil {
+		return nil, errors.New("rules reply is missing ok")
+	}
+	if !*reply.OK {
+		return nil, errors.New("broker rejected the rules request")
+	}
+	if len(reply.Profiles) == 0 {
+		return nil, errors.New("broker returned an empty rules snapshot")
+	}
+	return reply.Profiles, nil
+}
+
 func (s *Sender) sendHelperAction(
 	ctx context.Context,
 	frame launchPolicyGrantsRequest,
@@ -340,17 +427,18 @@ func ServeLaunchPolicyImports(
 	apply func(context.Context, map[string][]string) error,
 	closeApps func(context.Context, HelperLossCloseRequest) error,
 	restartHelper func(context.Context, HelperRestartRequest) error,
+	readRules func(context.Context) ([]managedapps.ChildProfile, error),
 	report func(error),
 ) error {
 	if serviceSID == nil {
 		return errors.New("launch policy server requires a service SID")
 	}
-	return serveLaunchPolicyImportsWithReader(
+	return serveLaunchPolicyImportsWithRulesReader(
 		ctx, listener,
 		func(ctx context.Context, receiver *Receiver) ([]byte, error) {
 			return receiver.readLaunchPolicyFrame(ctx, serviceSID)
 		},
-		apply, closeApps, restartHelper, report,
+		apply, closeApps, restartHelper, readRules, report,
 	)
 }
 
@@ -361,6 +449,21 @@ func serveLaunchPolicyImportsWithReader(
 	apply func(context.Context, map[string][]string) error,
 	closeApps func(context.Context, HelperLossCloseRequest) error,
 	restartHelper func(context.Context, HelperRestartRequest) error,
+	report func(error),
+) error {
+	return serveLaunchPolicyImportsWithRulesReader(
+		ctx, listener, readAuthenticated, apply, closeApps, restartHelper, nil, report,
+	)
+}
+
+func serveLaunchPolicyImportsWithRulesReader(
+	ctx context.Context,
+	listener *Listener,
+	readAuthenticated func(context.Context, *Receiver) ([]byte, error),
+	apply func(context.Context, map[string][]string) error,
+	closeApps func(context.Context, HelperLossCloseRequest) error,
+	restartHelper func(context.Context, HelperRestartRequest) error,
+	readRules func(context.Context) ([]managedapps.ChildProfile, error),
 	report func(error),
 ) error {
 	runCtx, cancel := context.WithCancel(ctx)
@@ -398,12 +501,12 @@ func serveLaunchPolicyImportsWithReader(
 		}
 
 		workers.Go(func() {
-			err := receiver.serveLaunchPolicyOperation(
+			err := receiver.serveLaunchPolicyOperationWithRules(
 				runCtx,
 				func(ctx context.Context) ([]byte, error) {
 					return readAuthenticated(ctx, receiver)
 				},
-				applySerially, true, closeApps, restartHelper,
+				applySerially, true, closeApps, restartHelper, readRules,
 			)
 			_ = receiver.Close()
 			if err != nil && report != nil {

@@ -70,6 +70,7 @@ func TestRunLaunchPolicyBrokerConfiguresHelperHandlers(t *testing.T) {
 				func(ctx context.Context, _ func(), _ func(map[string][]string) ([]byte, error),
 					closeApps func(context.Context, observationpipe.HelperLossCloseRequest) error,
 					restart func(context.Context, observationpipe.HelperRestartRequest) error,
+					_ func(context.Context) ([]managedapps.ChildProfile, error),
 				) error {
 					serves++
 					if (closeApps != nil) != tt.wantHandler {

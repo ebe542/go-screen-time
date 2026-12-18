@@ -9,6 +9,25 @@ import (
 	"golang.org/x/sys/windows/svc"
 )
 
+func TestBrokerRulesModeRequiresLaunchBroker(t *testing.T) {
+	for _, tt := range []struct {
+		useBrokerRules     bool
+		enableLaunchBroker bool
+		wantError          bool
+	}{
+		{},
+		{enableLaunchBroker: true},
+		{useBrokerRules: true, wantError: true},
+		{useBrokerRules: true, enableLaunchBroker: true},
+	} {
+		err := validateBrokerRulesMode(tt.useBrokerRules, tt.enableLaunchBroker)
+		if (err != nil) != tt.wantError {
+			t.Errorf("use broker rules = %t, enable launch broker = %t, error = %v, want error = %t",
+				tt.useBrokerRules, tt.enableLaunchBroker, err, tt.wantError)
+		}
+	}
+}
+
 func TestServiceHandlerWaitsForReadinessAndShutdown(t *testing.T) {
 	for _, tt := range []struct {
 		name    string

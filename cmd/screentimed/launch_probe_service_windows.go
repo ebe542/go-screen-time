@@ -9,6 +9,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
+	"github.com/ebe542/go-screen-time/internal/managedapps"
 	"github.com/ebe542/go-screen-time/internal/observationpipe"
 	"github.com/ebe542/go-screen-time/internal/observationservice"
 )
@@ -67,6 +68,7 @@ func serveLaunchBrokerImports(
 	buildCandidate func(map[string][]string) ([]byte, error),
 	closeApps func(context.Context, observationpipe.HelperLossCloseRequest) error,
 	restartHelper func(context.Context, observationpipe.HelperRestartRequest) error,
+	readRules func(context.Context) ([]managedapps.ChildProfile, error),
 ) error {
 	startupCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	apply, err := observationservice.NewWindowsLaunchPolicyGrantHandler(startupCtx, journalPath, buildCandidate)
@@ -76,7 +78,8 @@ func serveLaunchBrokerImports(
 	}
 
 	return serveLaunchBrokerPipe(ready, func(listener *observationpipe.Listener, sid *windows.SID) error {
-		return observationpipe.ServeLaunchPolicyImports(ctx, listener, sid, apply, closeApps, restartHelper, logLaunchBrokerError)
+		return observationpipe.ServeLaunchPolicyImports(ctx, listener, sid, apply, closeApps, restartHelper,
+			readRules, logLaunchBrokerError)
 	})
 }
 

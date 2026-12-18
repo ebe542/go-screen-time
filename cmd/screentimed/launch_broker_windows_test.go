@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -20,6 +21,20 @@ import (
 func TestRunLaunchPolicyBrokerLoadsRuleDatabaseBeforeServing(t *testing.T) {
 	const child = "S-1-5-21-100-200-300-1001"
 	const writer = `C:\School\writer.exe`
+	var profiles []managedapps.ChildProfile
+	if err := json.Unmarshal([]byte(`[{
+		"SID": "S-1-5-21-100-200-300-1001",
+		"Apps": [{
+			"ID": "writer",
+			"ExecutablePaths": ["C:\\School\\writer.exe"],
+			"Policy": {
+				"AppLimit": {"Limit": 600000000000},
+				"Schedule": {"WeekdayWindows": [{"start_minute": 840, "end_minute": 1140}]}
+			}
+		}]
+	}]`), &profiles); err != nil {
+		t.Fatal(err)
+	}
 	for _, state := range []string{"initialized", "empty snapshot", "missing file"} {
 		t.Run(state, func(t *testing.T) {
 			dir := t.TempDir()
@@ -30,10 +45,7 @@ func TestRunLaunchPolicyBrokerLoadsRuleDatabaseBeforeServing(t *testing.T) {
 					t.Fatal(err)
 				}
 				if state == "initialized" {
-					err = db.ImportProfiles([]managedapps.ChildProfile{{
-						SID:  child,
-						Apps: []managedapps.App{{ID: "writer", ExecutablePaths: []string{writer}}},
-					}})
+					err = db.ImportProfiles(profiles)
 				}
 				closeErr := db.Close()
 				if err != nil || closeErr != nil {
@@ -59,8 +71,16 @@ func TestRunLaunchPolicyBrokerLoadsRuleDatabaseBeforeServing(t *testing.T) {
 				ready = true
 			}, func(_ context.Context, signalReady func(), build func(map[string][]string) ([]byte, error),
 				_ func(context.Context, observationpipe.HelperLossCloseRequest) error,
-				_ func(context.Context, observationpipe.HelperRestartRequest) error) error {
+				_ func(context.Context, observationpipe.HelperRestartRequest) error,
+				readRules func(context.Context) ([]managedapps.ChildProfile, error)) error {
 				served = true
+				if readRules == nil {
+					t.Fatal("SQLite broker did not provide a rules reader")
+				}
+				got, err := readRules(context.Background())
+				if err != nil || !reflect.DeepEqual(got, profiles) {
+					t.Errorf("broker rules = %+v, error = %v, want the imported profiles", got, err)
+				}
 				granted, err := build(map[string][]string{child: {"writer"}})
 				if err != nil || !bytes.Contains(granted, []byte(writer)) {
 					t.Errorf("granted policy = %q, error = %v, want the stored writer path", granted, err)
@@ -129,8 +149,12 @@ func TestRunLaunchPolicyBrokerLoadsConfigBeforeServing(t *testing.T) {
 				ready = true
 			}, func(_ context.Context, signalReady func(), build func(map[string][]string) ([]byte, error),
 				_ func(context.Context, observationpipe.HelperLossCloseRequest) error,
-				_ func(context.Context, observationpipe.HelperRestartRequest) error) error {
+				_ func(context.Context, observationpipe.HelperRestartRequest) error,
+				readRules func(context.Context) ([]managedapps.ChildProfile, error)) error {
 				served = true
+				if readRules != nil {
+					t.Error("JSON broker unexpectedly provided a rules reader")
+				}
 				if ready {
 					t.Error("broker reported ready before entering the listener")
 				}
