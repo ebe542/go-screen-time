@@ -71,6 +71,7 @@ func serveLaunchBrokerImports(
 	restartHelper func(context.Context, observationpipe.HelperRestartRequest) error,
 	readRules func(context.Context) ([]managedapps.ChildProfile, error),
 	updateLimit func(context.Context, control.AppLimitUpdate) (control.ChildRules, error),
+	createApp func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error),
 ) error {
 	startupCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	apply, err := observationservice.NewWindowsLaunchPolicyGrantHandler(startupCtx, journalPath, buildCandidate)
@@ -81,7 +82,7 @@ func serveLaunchBrokerImports(
 
 	return serveLaunchBrokerPipe(ready, func(listener *observationpipe.Listener, sid *windows.SID) error {
 		return observationpipe.ServeLaunchPolicyImports(ctx, listener, sid, apply, closeApps, restartHelper,
-			readRules, updateLimit, logLaunchBrokerError)
+			readRules, updateLimit, createApp, logLaunchBrokerError)
 	})
 }
 

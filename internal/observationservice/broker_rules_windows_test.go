@@ -20,7 +20,7 @@ import (
 	"github.com/ebe542/go-screen-time/internal/storage/sqlite"
 )
 
-func TestParentPipeUpdatesBrokerAppLimit(t *testing.T) {
+func TestParentPipeWritesBrokerAppRules(t *testing.T) {
 	const child = "S-1-5-21-100-200-300-1001"
 	const password = "test parent password"
 	verifier, err := control.HashParentPassword(password)
@@ -59,6 +59,9 @@ func TestParentPipeUpdatesBrokerAppLimit(t *testing.T) {
 				},
 				updateBrokerLimit: func(_ context.Context, update control.AppLimitUpdate) (control.ChildRules, error) {
 					return brokerRules.UpdateAppLimit(update)
+				},
+				createBrokerApp: func(_ context.Context, request control.ChildAppRuleCreate) (control.ChildRules, error) {
+					return brokerRules.CreateChildAppRule(request, func(policy.StoredAppRule) error { return nil })
 				},
 			})
 	}()
@@ -148,6 +151,27 @@ func TestParentPipeUpdatesBrokerAppLimit(t *testing.T) {
 	if got := exchange(request); got.Status != "rules_conflict" || got.Rules != nil {
 		t.Fatalf("stale update = %+v, want a revision conflict", got)
 	}
+
+	const writer = `C:\School\writer.exe`
+	create := map[string]any{
+		"action": "create_child_app_rule", "child_id": child, "expected_revision": updated.Rules.Revision,
+		"app": control.AppRuleInput{ID: "writer", ExecutablePaths: []string{writer}},
+	}
+	created := exchange(create)
+	if created.Status != "ok" || created.Rules == nil || created.Rules.Revision == "" ||
+		created.Rules.Revision == updated.Rules.Revision {
+		t.Fatalf("create = %+v, want rules with a new revision", created)
+	}
+	got = exchange(read)
+	if got.Status != "ok" || got.Rules == nil || got.Rules.Revision != created.Rules.Revision ||
+		len(got.Rules.Apps) != 2 || got.Rules.Apps[1].ID != "writer" ||
+		len(got.Rules.Apps[1].ExecutablePaths) != 1 || got.Rules.Apps[1].ExecutablePaths[0] != writer {
+		t.Fatalf("active rules = %+v, want the new revision and writer rule", got)
+	}
+	create["app"] = control.AppRuleInput{ID: "another", ExecutablePaths: []string{`C:\School\another.exe`}}
+	if got := exchange(create); got.Status != "rules_conflict" || got.Rules != nil {
+		t.Fatalf("stale create = %+v, want a revision conflict", got)
+	}
 }
 
 func TestBrokerAppLimitUpdaterReconcilesActiveRulesWithoutRetryingWrite(t *testing.T) {
@@ -197,21 +221,8 @@ func TestBrokerAppLimitUpdaterReconcilesActiveRulesWithoutRetryingWrite(t *testi
 			if err != nil {
 				t.Fatal(err)
 			}
-			request := control.AppLimitUpdate{
-				ChildID: child, AppID: "game", LimitMinutes: 20, ExpectedRevision: before.Revision,
-			}
 			writes, reads := 0, 0
-			update := newBrokerAppLimitUpdater(context.Background(), active,
-				func(_ context.Context, got control.AppLimitUpdate) (control.ChildRules, error) {
-					writes++
-					if got != request {
-						t.Errorf("broker request = %+v, want %+v", got, request)
-					}
-					if tt.sendErr != nil {
-						return control.ChildRules{}, tt.sendErr
-					}
-					return brokerRules, nil
-				},
+			writeRules := newBrokerRuleWriter(context.Background(), active,
 				func(context.Context) ([]managedapps.ChildProfile, error) {
 					reads++
 					if tt.fetchErr != nil {
@@ -221,7 +232,13 @@ func TestBrokerAppLimitUpdaterReconcilesActiveRulesWithoutRetryingWrite(t *testi
 				},
 			)
 
-			result, err := update(request)
+			result, err := writeRules(func(context.Context) (control.ChildRules, error) {
+				writes++
+				if tt.sendErr != nil {
+					return control.ChildRules{}, tt.sendErr
+				}
+				return brokerRules, nil
+			})
 			wantErr := errors.Join(tt.sendErr, tt.fetchErr)
 			if (err != nil) != (wantErr != nil) ||
 				(tt.sendErr != nil && !errors.Is(err, tt.sendErr)) ||

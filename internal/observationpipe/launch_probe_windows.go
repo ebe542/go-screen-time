@@ -34,12 +34,19 @@ type launchPolicyAppLimitReply struct {
 	Rules  *control.ChildRules `json:"rules,omitempty"`
 }
 
+type launchPolicyAppRuleCreate struct {
+	ChildID          string               `json:"child_id"`
+	ExpectedRevision string               `json:"expected_revision"`
+	App              control.AppRuleInput `json:"app"`
+}
+
 type launchPolicyGrantsRequest struct {
 	Operation string                      `json:"operation"`
 	Grants    map[string][]string         `json:"grants"`
 	Close     *HelperLossCloseRequest     `json:"close,omitempty"`
 	Restart   *HelperRestartRequest       `json:"restart,omitempty"`
 	Update    *launchPolicyAppLimitUpdate `json:"update,omitempty"`
+	Create    *launchPolicyAppRuleCreate  `json:"create,omitempty"`
 }
 
 // HelperLossCloseRequest identifies the session and apps for a close attempt.
@@ -90,7 +97,7 @@ func (r *Receiver) serveLaunchPolicyOperation(
 	restartHelper func(context.Context, HelperRestartRequest) error,
 ) error {
 	return r.serveLaunchPolicyOperationWithRules(
-		ctx, readAuthenticated, apply, reportApplyError, closeApps, restartHelper, nil, nil,
+		ctx, readAuthenticated, apply, reportApplyError, closeApps, restartHelper, nil, nil, nil,
 	)
 }
 
@@ -103,6 +110,7 @@ func (r *Receiver) serveLaunchPolicyOperationWithRules(
 	restartHelper func(context.Context, HelperRestartRequest) error,
 	readRules func(context.Context) ([]managedapps.ChildProfile, error),
 	updateAppLimit func(context.Context, control.AppLimitUpdate) (control.ChildRules, error),
+	createApp func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error),
 ) error {
 	readCtx, cancelRead := context.WithTimeout(ctx, 5*time.Second)
 	payload, err := readAuthenticated(readCtx)
@@ -148,6 +156,30 @@ func (r *Receiver) serveLaunchPolicyOperationWithRules(
 			updateCtx, cancelUpdate := context.WithTimeout(ctx, 5*time.Second)
 			rules, err := updateAppLimit(updateCtx, control.AppLimitUpdate(*request.Update))
 			cancelUpdate()
+
+			switch {
+			case err == nil:
+				reply.Status = "ok"
+				reply.Rules = &rules
+			case errors.Is(err, control.ErrChildRulesConflict):
+				reply.Status = "rules_conflict"
+			case errors.Is(err, control.ErrChildRulesNotFound):
+				reply.Status = "child_not_found"
+			}
+		}
+
+		replyCtx, cancelReply := context.WithTimeout(ctx, 5*time.Second)
+		defer cancelReply()
+		return writeFrame(replyCtx, r.conn, reply)
+	}
+
+	if request.Operation == "create_child_app_rule" {
+		reply := launchPolicyAppLimitReply{Status: "rules_unavailable"}
+
+		if createApp != nil && request.Create != nil {
+			createCtx, cancelCreate := context.WithTimeout(ctx, 5*time.Second)
+			rules, err := createApp(createCtx, control.ChildAppRuleCreate(*request.Create))
+			cancelCreate()
 
 			switch {
 			case err == nil:
@@ -358,6 +390,38 @@ func (s *Sender) SendLaunchPolicyAppLimitUpdate(
 	})
 }
 
+// SendLaunchPolicyCreateAppRule sends a new app rule to the verified broker.
+func (s *Sender) SendLaunchPolicyCreateAppRule(
+	ctx context.Context,
+	create control.ChildAppRuleCreate,
+) (control.ChildRules, error) {
+	return s.sendLaunchPolicyCreateAppRule(ctx, create, func() error {
+		return verifyServiceServer(s.ServerPID, func() (uint32, bool, error) {
+			return queryNamedServiceStatus(LaunchPolicyServiceName)
+		})
+	})
+}
+
+func (s *Sender) sendLaunchPolicyCreateAppRule(
+	ctx context.Context,
+	create control.ChildAppRuleCreate,
+	verifyServer func() error,
+) (control.ChildRules, error) {
+	if err := verifyServer(); err != nil {
+		return control.ChildRules{}, fmt.Errorf("verify launch policy broker: %w", err)
+	}
+
+	wireCreate := launchPolicyAppRuleCreate(create)
+	request := launchPolicyGrantsRequest{
+		Operation: "create_child_app_rule",
+		Create:    &wireCreate,
+	}
+	if err := writeFrame(ctx, s.conn, request); err != nil {
+		return control.ChildRules{}, fmt.Errorf("write app rule creation request: %w", err)
+	}
+	return s.readLaunchPolicyRuleWriteReply(ctx, create.ChildID)
+}
+
 func (s *Sender) sendLaunchPolicyAppLimitUpdate(
 	ctx context.Context,
 	update control.AppLimitUpdate,
@@ -376,18 +440,22 @@ func (s *Sender) sendLaunchPolicyAppLimitUpdate(
 		return control.ChildRules{}, fmt.Errorf("write app limit update: %w", err)
 	}
 
+	return s.readLaunchPolicyRuleWriteReply(ctx, update.ChildID)
+}
+
+func (s *Sender) readLaunchPolicyRuleWriteReply(ctx context.Context, childID string) (control.ChildRules, error) {
 	payload, err := readFrame(ctx, s.conn)
 	if err != nil {
-		return control.ChildRules{}, fmt.Errorf("read app limit update reply: %w", err)
+		return control.ChildRules{}, fmt.Errorf("read rule update reply: %w", err)
 	}
 	var reply launchPolicyAppLimitReply
 	if err := json.Unmarshal(payload, &reply); err != nil {
-		return control.ChildRules{}, fmt.Errorf("decode app limit update reply: %w", err)
+		return control.ChildRules{}, fmt.Errorf("decode rule update reply: %w", err)
 	}
 
 	switch reply.Status {
 	case "ok":
-		if reply.Rules == nil || reply.Rules.ChildID != update.ChildID || reply.Rules.Revision == "" {
+		if reply.Rules == nil || reply.Rules.ChildID != childID || reply.Rules.Revision == "" {
 			return control.ChildRules{}, errors.New("broker returned invalid updated child rules")
 		}
 		return *reply.Rules, nil
@@ -396,9 +464,9 @@ func (s *Sender) sendLaunchPolicyAppLimitUpdate(
 	case "child_not_found":
 		return control.ChildRules{}, control.ErrChildRulesNotFound
 	case "rules_unavailable":
-		return control.ChildRules{}, errors.New("broker app limit update unavailable")
+		return control.ChildRules{}, errors.New("broker rule update unavailable")
 	default:
-		return control.ChildRules{}, fmt.Errorf("unexpected app limit update status %q", reply.Status)
+		return control.ChildRules{}, fmt.Errorf("unexpected rule update status %q", reply.Status)
 	}
 }
 
@@ -524,6 +592,7 @@ func ServeLaunchPolicyImports(
 	restartHelper func(context.Context, HelperRestartRequest) error,
 	readRules func(context.Context) ([]managedapps.ChildProfile, error),
 	updateLimit func(context.Context, control.AppLimitUpdate) (control.ChildRules, error),
+	createApp func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error),
 	report func(error),
 ) error {
 	if serviceSID == nil {
@@ -534,7 +603,7 @@ func ServeLaunchPolicyImports(
 		func(ctx context.Context, receiver *Receiver) ([]byte, error) {
 			return receiver.readLaunchPolicyFrame(ctx, serviceSID)
 		},
-		apply, closeApps, restartHelper, readRules, updateLimit, report,
+		apply, closeApps, restartHelper, readRules, updateLimit, createApp, report,
 	)
 }
 
@@ -548,7 +617,7 @@ func serveLaunchPolicyImportsWithReader(
 	report func(error),
 ) error {
 	return serveLaunchPolicyImportsWithRulesReader(
-		ctx, listener, readAuthenticated, apply, closeApps, restartHelper, nil, nil, report,
+		ctx, listener, readAuthenticated, apply, closeApps, restartHelper, nil, nil, nil, report,
 	)
 }
 
@@ -561,6 +630,7 @@ func serveLaunchPolicyImportsWithRulesReader(
 	restartHelper func(context.Context, HelperRestartRequest) error,
 	readRules func(context.Context) ([]managedapps.ChildProfile, error),
 	updateLimit func(context.Context, control.AppLimitUpdate) (control.ChildRules, error),
+	createApp func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error),
 	report func(error),
 ) error {
 	runCtx, cancel := context.WithCancel(ctx)
@@ -603,7 +673,7 @@ func serveLaunchPolicyImportsWithRulesReader(
 				func(ctx context.Context) ([]byte, error) {
 					return readAuthenticated(ctx, receiver)
 				},
-				applySerially, true, closeApps, restartHelper, readRules, updateLimit,
+				applySerially, true, closeApps, restartHelper, readRules, updateLimit, createApp,
 			)
 			_ = receiver.Close()
 			if err != nil && report != nil {

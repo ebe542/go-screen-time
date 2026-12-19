@@ -615,13 +615,17 @@ In a Windows 11 VM, the broker removed the `winver.exe` launch exception after t
 
 Start the registered observation service with both `-enable-launch-broker` and `-use-broker-rules` to use the imported SQLite rules for time enforcement. At startup, the observation service verifies the broker over the protected named pipe, fetches the child profiles, and validates them before opening its listeners. A failed fetch or invalid profile set stops startup.
 
-The observation configuration still requires a `children` array, which can be empty in this mode. The service uses the broker profiles for child and app rules and continues to read parent access and bonus message settings from `profiles.json`. The usage database stores usage and bonus time. Existing app rules and app limit overrides in the usage database are skipped in this mode. Parents can read rules, view usage, grant bonus time, and change an app's time limit. Creating, editing, and deleting app rules and resetting app limits are unavailable in this mode.
+The observation configuration still requires a `children` array, which can be empty in this mode. The service uses the broker profiles for child and app rules and continues to read parent access and bonus message settings from `profiles.json`. The usage database stores usage and bonus time. Existing app rules and app limit overrides in the usage database are skipped in this mode. Parents can read rules, view usage, grant bonus time, change an app's time limit, and create app rules. Editing and deleting app rules and resetting app limits are unavailable in this mode.
 
 In a Windows 11 VM with AppLocker in AuditOnly mode, the observation service used a two-minute limit from the broker while its local configuration contained a one-minute limit for `winver.exe`. The service reported the app as blocked after two minutes of foreground use, and the broker removed the launch exception from the effective policy.
 
 Use the existing `-set-app-limit` command with the current revision from `-rules`. The broker saves the new limit in `rules.db`, and the observation service loads the updated rules without a restart. If the revision is stale, read the current rules before submitting a new change.
 
 In the Windows 11 VM, a parent lowered the `winver.exe` limit from two minutes to one minute after the child had already used the app for more than a minute. The helper closed the window, and the broker removed the launch exception from the effective audit policy. The one-minute limit and its revision were still present after both services restarted.
+
+Use `-create-app-rule` with an app definition file and the current revision from `-rules`. The broker validates the app and its executable paths, saves the new profile in `rules.db`, and returns the new revision. The observation service reloads the profile, and the broker can add the executable path to the AppLocker launch exceptions when it receives a grant for the app.
+
+In the Windows 11 VM, a parent added an unrestricted rule for `charmap.exe`. Its path appeared in the child's effective AuditOnly policy while the session helper was connected. Both services kept running during the change. The new rule and revision were still present after both services restarted.
 
 ### Parent CLI setup and Windows smoke test
 

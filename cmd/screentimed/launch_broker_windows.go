@@ -53,6 +53,7 @@ func runLaunchPolicyBroker(
 		func(context.Context, observationpipe.HelperRestartRequest) error,
 		func(context.Context) ([]managedapps.ChildProfile, error),
 		func(context.Context, control.AppLimitUpdate) (control.ChildRules, error),
+		func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error),
 	) error,
 	startClose func(context.Context, string, string, string, []string) error,
 	startRestart func(context.Context, string, string, string, string) error,
@@ -99,17 +100,37 @@ func runLaunchPolicyBroker(
 	if err != nil {
 		return err
 	}
+	var readRules func(context.Context) ([]managedapps.ChildProfile, error)
+	currentRegistry := func(ctx context.Context) (*managedapps.Registry, error) {
+		if readRules == nil {
+			return registry, nil
+		}
+		profiles, err := readRules(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("read current launch rules: %w", err)
+		}
+		return managedapps.NewRegistry(profiles)
+	}
+
 	var closeApps func(context.Context, observationpipe.HelperLossCloseRequest) error
 	if config.CloseHelperPath != "" {
 		closeApps = func(ctx context.Context, request observationpipe.HelperLossCloseRequest) error {
-			return closeAppsAfterHelperLoss(ctx, registry, config.CloseHelperPath, request, startClose)
+			current, err := currentRegistry(ctx)
+			if err != nil {
+				return err
+			}
+			return closeAppsAfterHelperLoss(ctx, current, config.CloseHelperPath, request, startClose)
 		}
 	}
 
 	build := func(grants map[string][]string) ([]byte, error) {
+		current, err := currentRegistry(ctx)
+		if err != nil {
+			return nil, err
+		}
 		filtered := make(map[string][]string, len(grants))
 		for sid, requested := range grants {
-			profile, ok := registry.Profile(sid)
+			profile, ok := current.Profile(sid)
 			if !ok {
 				return nil, fmt.Errorf("unknown child SID %q", sid)
 			}
@@ -131,7 +152,7 @@ func runLaunchPolicyBroker(
 		}
 
 		return managedapps.BuildGrantedLaunchPolicyXMLWithMode(
-			registry, config.Baseline, filtered, exeMode,
+			current, config.Baseline, filtered, exeMode,
 		)
 	}
 	var restartHelper func(context.Context, observationpipe.HelperRestartRequest) error
@@ -148,8 +169,8 @@ func runLaunchPolicyBroker(
 				request.SessionID, config.RestartObservationPipe)
 		}
 	}
-	var readRules func(context.Context) ([]managedapps.ChildProfile, error)
 	var updateLimit func(context.Context, control.AppLimitUpdate) (control.ChildRules, error)
+	var createApp func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error)
 
 	if config.RulesDB != "" {
 		db, err := sqlite.OpenRuleDatabase(config.RulesDB)
@@ -170,9 +191,15 @@ func runLaunchPolicyBroker(
 			}
 			return updateBrokerAppLimit(db, update)
 		}
+		createApp = func(ctx context.Context, request control.ChildAppRuleCreate) (control.ChildRules, error) {
+			if err := ctx.Err(); err != nil {
+				return control.ChildRules{}, err
+			}
+			return createBrokerAppRule(db, config.Baseline, request)
+		}
 	}
 
-	return serve(ctx, ready, build, closeApps, restartHelper, readRules, updateLimit)
+	return serve(ctx, ready, build, closeApps, restartHelper, readRules, updateLimit, createApp)
 }
 
 func closeAppsAfterHelperLoss(
@@ -223,6 +250,52 @@ func loadLaunchBrokerConfig(configPath string) (launchBrokerConfig, error) {
 	}
 
 	return config, nil
+}
+
+func createBrokerAppRule(
+	db *sqlite.RuleDatabase,
+	baseline []string,
+	request control.ChildAppRuleCreate,
+) (control.ChildRules, error) {
+	profiles, err := db.Profiles()
+	if err != nil {
+		return control.ChildRules{}, fmt.Errorf("read rule snapshot: %w", err)
+	}
+	registry, err := managedapps.NewRegistry(profiles)
+	if err != nil {
+		return control.ChildRules{}, fmt.Errorf("validate rule snapshot: %w", err)
+	}
+
+	proposed, err := control.PrepareChildAppRule(registry, request)
+	if err != nil {
+		return control.ChildRules{}, err
+	}
+	next, err := registry.WithChildProfile(proposed)
+	if err != nil {
+		return control.ChildRules{}, err
+	}
+	if _, err := managedapps.BuildLaunchPolicyXML(next, baseline); err != nil {
+		return control.ChildRules{}, fmt.Errorf("validate launch paths: %w", err)
+	}
+	updated, err := control.NewActiveChildRules(next, nil).ChildRules(request.ChildID)
+	if err != nil {
+		return control.ChildRules{}, err
+	}
+
+	replacement := slices.Clone(profiles)
+	for i, profile := range replacement {
+		if profile.SID == request.ChildID {
+			replacement[i] = proposed
+			break
+		}
+	}
+	if err := db.ReplaceProfiles(profiles, replacement); err != nil {
+		if errors.Is(err, sqlite.ErrRuleSnapshotConflict) {
+			return control.ChildRules{}, control.ErrChildRulesConflict
+		}
+		return control.ChildRules{}, fmt.Errorf("save app rule: %w", err)
+	}
+	return updated, nil
 }
 
 func updateBrokerAppLimit(

@@ -75,10 +75,11 @@ func TestRunLaunchPolicyBrokerLoadsRuleDatabaseBeforeServing(t *testing.T) {
 				_ func(context.Context, observationpipe.HelperLossCloseRequest) error,
 				_ func(context.Context, observationpipe.HelperRestartRequest) error,
 				readRules func(context.Context) ([]managedapps.ChildProfile, error),
-				updateLimit func(context.Context, control.AppLimitUpdate) (control.ChildRules, error)) error {
+				updateLimit func(context.Context, control.AppLimitUpdate) (control.ChildRules, error),
+				createApp func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error)) error {
 				served = true
-				if readRules == nil || updateLimit == nil {
-					t.Fatal("SQLite broker did not provide both rule handlers")
+				if readRules == nil || updateLimit == nil || createApp == nil {
+					t.Fatal("SQLite broker did not provide the rule handlers")
 				}
 				got, err := readRules(context.Background())
 				if err != nil || !reflect.DeepEqual(got, profiles) {
@@ -115,6 +116,23 @@ func TestRunLaunchPolicyBrokerLoadsRuleDatabaseBeforeServing(t *testing.T) {
 				revoked, err := build(map[string][]string{child: {}})
 				if err != nil || bytes.Contains(revoked, []byte(writer)) {
 					t.Errorf("revoked policy = %q, error = %v, want the baseline only", revoked, err)
+				}
+				const calculator = `C:\School\calculator.exe`
+				created, err := createApp(context.Background(), control.ChildAppRuleCreate{
+					ChildID: child, ExpectedRevision: updated.Revision,
+					App: control.AppRuleInput{ID: "calculator", ExecutablePaths: []string{calculator}},
+				})
+				if err != nil || created.Revision == "" || created.Revision == updated.Revision {
+					t.Fatalf("create = %+v, error = %v, want rules with a new revision", created, err)
+				}
+				policyWithoutGrant, err := build(map[string][]string{child: {"writer"}})
+				if err != nil || !bytes.Equal(policyWithoutGrant, granted) {
+					t.Fatalf("policy after create without the new grant = %q, error = %v, want only the writer grant", policyWithoutGrant, err)
+				}
+				policyWithGrant, err := build(map[string][]string{child: {"writer", "calculator"}})
+				if err != nil || !bytes.Contains(policyWithGrant, []byte(writer)) ||
+					!bytes.Contains(policyWithGrant, []byte(calculator)) {
+					t.Fatalf("policy with the new grant = %q, error = %v, want both registered paths", policyWithGrant, err)
 				}
 				signalReady()
 				return serveErr
@@ -178,9 +196,10 @@ func TestRunLaunchPolicyBrokerLoadsConfigBeforeServing(t *testing.T) {
 				_ func(context.Context, observationpipe.HelperLossCloseRequest) error,
 				_ func(context.Context, observationpipe.HelperRestartRequest) error,
 				readRules func(context.Context) ([]managedapps.ChildProfile, error),
-				updateLimit func(context.Context, control.AppLimitUpdate) (control.ChildRules, error)) error {
+				updateLimit func(context.Context, control.AppLimitUpdate) (control.ChildRules, error),
+				createApp func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error)) error {
 				served = true
-				if readRules != nil || updateLimit != nil {
+				if readRules != nil || updateLimit != nil || createApp != nil {
 					t.Error("JSON broker unexpectedly provided a rule handler")
 				}
 				if ready {
