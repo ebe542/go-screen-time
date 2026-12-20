@@ -25,9 +25,9 @@ func newLaunchPolicyUpdater(
 	return &launchPolicyUpdater{build: build, apply: apply}
 }
 
-func newLaunchGrantUpdater(
-	build func(time.Time) (map[string][]string, error),
-	send func(context.Context, map[string][]string) error,
+func newLaunchGrantUpdater[Grants any](
+	build func(time.Time) (Grants, error),
+	send func(context.Context, Grants) error,
 ) *launchPolicyUpdater {
 	return newLaunchPolicyUpdater(
 		func(at time.Time) ([]byte, error) {
@@ -38,7 +38,7 @@ func newLaunchGrantUpdater(
 			return json.Marshal(grants)
 		},
 		func(ctx context.Context, data []byte) error {
-			var grants map[string][]string
+			var grants Grants
 			if err := json.Unmarshal(data, &grants); err != nil {
 				return fmt.Errorf("decode launch grant snapshot: %w", err)
 			}
@@ -47,12 +47,12 @@ func newLaunchGrantUpdater(
 	)
 }
 
-func newMonitoredLaunchGrantUpdater(
+func newMonitoredLaunchGrantUpdater[Grants any](
 	intake *control.ObservationIntake,
-	build func(time.Time, string) (map[string][]string, error),
-	send func(context.Context, map[string][]string) error,
+	build func(time.Time, string) (Grants, error),
+	send func(context.Context, Grants) error,
 ) *launchPolicyUpdater {
-	updater := newLaunchGrantUpdater(func(at time.Time) (map[string][]string, error) {
+	updater := newLaunchGrantUpdater(func(at time.Time) (Grants, error) {
 		return build(at, intake.MonitoredChildSID())
 	}, send)
 	updater.followsMonitoring = true

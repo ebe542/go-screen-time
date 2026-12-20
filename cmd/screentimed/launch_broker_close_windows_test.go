@@ -68,12 +68,13 @@ func TestRunLaunchPolicyBrokerConfiguresHelperHandlers(t *testing.T) {
 
 			serves, starts, restarts := 0, 0, 0
 			err = runLaunchPolicyBroker(context.Background(), configPath, func() {},
-				func(ctx context.Context, _ func(), _ func(map[string][]string) ([]byte, error),
+				func(ctx context.Context, _ func(), _ func(map[string][]string, map[string]string) ([]byte, error),
 					closeApps func(context.Context, observationpipe.HelperLossCloseRequest) error,
 					restart func(context.Context, observationpipe.HelperRestartRequest) error,
 					_ func(context.Context) ([]managedapps.ChildProfile, error),
 					_ func(context.Context, control.AppLimitUpdate) (control.ChildRules, error),
 					_ func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error),
+					_ func(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error),
 				) error {
 					serves++
 					if (closeApps != nil) != tt.wantHandler {

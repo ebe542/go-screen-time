@@ -15,8 +15,8 @@ import (
 func NewWindowsLaunchPolicyGrantHandler(
 	ctx context.Context,
 	journalPath string,
-	build func(map[string][]string) ([]byte, error),
-) (func(context.Context, map[string][]string) error, error) {
+	build func(map[string][]string, map[string]string) ([]byte, error),
+) (func(context.Context, map[string][]string, map[string]string) error, error) {
 	if !filepath.IsAbs(journalPath) {
 		return nil, errors.New("launch broker requires an absolute journal path")
 	}
@@ -28,8 +28,8 @@ func newLaunchPolicyGrantHandler(
 	ctx context.Context,
 	backend launchPolicyBackend,
 	journalPath string,
-	build func(map[string][]string) ([]byte, error),
-) (func(context.Context, map[string][]string) error, error) {
+	build func(map[string][]string, map[string]string) ([]byte, error),
+) (func(context.Context, map[string][]string, map[string]string) error, error) {
 	record, err := loadLaunchPolicyJournal(journalPath)
 	if err != nil {
 		return nil, err
@@ -42,8 +42,8 @@ func newLaunchPolicyGrantHandler(
 		return nil, fmt.Errorf("initialize launch policy state: %w", err)
 	}
 
-	return func(ctx context.Context, grants map[string][]string) error {
-		candidate, err := build(grants)
+	return func(ctx context.Context, grants map[string][]string, revisions map[string]string) error {
+		candidate, err := build(grants, revisions)
 		if err != nil {
 			return fmt.Errorf("build launch policy from grants: %w", err)
 		}

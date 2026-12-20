@@ -71,14 +71,15 @@ func TestRunLaunchPolicyBrokerLoadsRuleDatabaseBeforeServing(t *testing.T) {
 			served, ready := false, false
 			err = runLaunchPolicyBroker(context.Background(), configPath, func() {
 				ready = true
-			}, func(_ context.Context, signalReady func(), build func(map[string][]string) ([]byte, error),
+			}, func(_ context.Context, signalReady func(), build func(map[string][]string, map[string]string) ([]byte, error),
 				_ func(context.Context, observationpipe.HelperLossCloseRequest) error,
 				_ func(context.Context, observationpipe.HelperRestartRequest) error,
 				readRules func(context.Context) ([]managedapps.ChildProfile, error),
 				updateLimit func(context.Context, control.AppLimitUpdate) (control.ChildRules, error),
-				createApp func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error)) error {
+				createApp func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error),
+				editApp func(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error)) error {
 				served = true
-				if readRules == nil || updateLimit == nil || createApp == nil {
+				if readRules == nil || updateLimit == nil || createApp == nil || editApp == nil {
 					t.Fatal("SQLite broker did not provide the rule handlers")
 				}
 				got, err := readRules(context.Background())
@@ -109,11 +110,11 @@ func TestRunLaunchPolicyBrokerLoadsRuleDatabaseBeforeServing(t *testing.T) {
 				if err != nil || !reflect.DeepEqual(latest, stored) {
 					t.Fatalf("stored rules = %+v, error = %v, want the same profiles as read_rules", stored, err)
 				}
-				granted, err := build(map[string][]string{child: {"writer"}})
+				granted, err := build(map[string][]string{child: {"writer"}}, map[string]string{child: updated.Revision})
 				if err != nil || !bytes.Contains(granted, []byte(writer)) {
 					t.Errorf("granted policy = %q, error = %v, want the stored writer path", granted, err)
 				}
-				revoked, err := build(map[string][]string{child: {}})
+				revoked, err := build(map[string][]string{child: {}}, map[string]string{child: updated.Revision})
 				if err != nil || bytes.Contains(revoked, []byte(writer)) {
 					t.Errorf("revoked policy = %q, error = %v, want the baseline only", revoked, err)
 				}
@@ -125,14 +126,38 @@ func TestRunLaunchPolicyBrokerLoadsRuleDatabaseBeforeServing(t *testing.T) {
 				if err != nil || created.Revision == "" || created.Revision == updated.Revision {
 					t.Fatalf("create = %+v, error = %v, want rules with a new revision", created, err)
 				}
-				policyWithoutGrant, err := build(map[string][]string{child: {"writer"}})
+				policyWithoutGrant, err := build(map[string][]string{child: {"writer"}}, map[string]string{child: created.Revision})
 				if err != nil || !bytes.Equal(policyWithoutGrant, granted) {
 					t.Fatalf("policy after create without the new grant = %q, error = %v, want only the writer grant", policyWithoutGrant, err)
 				}
-				policyWithGrant, err := build(map[string][]string{child: {"writer", "calculator"}})
+				policyWithGrant, err := build(map[string][]string{child: {"writer", "calculator"}}, map[string]string{child: created.Revision})
 				if err != nil || !bytes.Contains(policyWithGrant, []byte(writer)) ||
 					!bytes.Contains(policyWithGrant, []byte(calculator)) {
 					t.Fatalf("policy with the new grant = %q, error = %v, want both registered paths", policyWithGrant, err)
+				}
+				const replacement = `C:\School\calculator-new.exe`
+				edit := control.ChildAppRuleEdit{
+					ChildID: child, ExpectedRevision: created.Revision,
+					App: control.AppRuleInput{ID: "calculator", ExecutablePaths: []string{replacement}},
+				}
+				edited, err := editApp(context.Background(), edit)
+				if err != nil || edited.Revision == "" || edited.Revision == created.Revision {
+					t.Fatalf("edit = %+v, error = %v, want rules with a new revision", edited, err)
+				}
+				if _, err := editApp(context.Background(), edit); !errors.Is(err, control.ErrChildRulesConflict) {
+					t.Fatalf("stale edit error = %v, want revision conflict", err)
+				}
+
+				for _, revisions := range []map[string]string{nil, {child: created.Revision}} {
+					policy, err := build(map[string][]string{child: {"calculator"}}, revisions)
+					if err != nil || !bytes.Equal(policy, revoked) {
+						t.Fatalf("policy with revisions %v = %q, error = %v, want baseline only", revisions, policy, err)
+					}
+				}
+				current, err := build(map[string][]string{child: {"writer", "calculator"}}, map[string]string{child: edited.Revision})
+				if err != nil || !bytes.Contains(current, []byte(writer)) ||
+					!bytes.Contains(current, []byte(replacement)) || bytes.Contains(current, []byte(calculator)) {
+					t.Fatalf("policy with the current revision = %q, error = %v, want writer and the replacement path", current, err)
 				}
 				signalReady()
 				return serveErr
@@ -192,14 +217,15 @@ func TestRunLaunchPolicyBrokerLoadsConfigBeforeServing(t *testing.T) {
 			served, ready := false, false
 			err := runLaunchPolicyBroker(context.Background(), configPath, func() {
 				ready = true
-			}, func(_ context.Context, signalReady func(), build func(map[string][]string) ([]byte, error),
+			}, func(_ context.Context, signalReady func(), build func(map[string][]string, map[string]string) ([]byte, error),
 				_ func(context.Context, observationpipe.HelperLossCloseRequest) error,
 				_ func(context.Context, observationpipe.HelperRestartRequest) error,
 				readRules func(context.Context) ([]managedapps.ChildProfile, error),
 				updateLimit func(context.Context, control.AppLimitUpdate) (control.ChildRules, error),
-				createApp func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error)) error {
+				createApp func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error),
+				editApp func(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error)) error {
 				served = true
-				if readRules != nil || updateLimit != nil || createApp != nil {
+				if readRules != nil || updateLimit != nil || createApp != nil || editApp != nil {
 					t.Error("JSON broker unexpectedly provided a rule handler")
 				}
 				if ready {
@@ -208,7 +234,7 @@ func TestRunLaunchPolicyBrokerLoadsConfigBeforeServing(t *testing.T) {
 				if tt.wantExeMode == "" {
 					return serveErr
 				}
-				data, err := build(map[string][]string{child: {"writer"}})
+				data, err := build(map[string][]string{child: {"writer"}}, nil)
 				if err != nil || !strings.Contains(string(data), `C:\School\writer.exe`) {
 					t.Errorf("registered writer produced %q, error = %v", data, err)
 				}
@@ -234,15 +260,15 @@ func TestRunLaunchPolicyBrokerLoadsConfigBeforeServing(t *testing.T) {
 				log.SetOutput(&messages)
 				t.Cleanup(func() { log.SetOutput(originalLogger) })
 
-				mixed, err := build(map[string][]string{child: {"writer", "unregistered"}})
+				mixed, err := build(map[string][]string{child: {"writer", "unregistered"}}, nil)
 				if err != nil || !bytes.Equal(mixed, initial) {
 					t.Errorf("mixed grant list = %q, error = %v, want the registered writer grant only", mixed, err)
 				}
-				baselineOnly, err := build(map[string][]string{child: {}})
+				baselineOnly, err := build(map[string][]string{child: {}}, nil)
 				if err != nil || bytes.Contains(baselineOnly, []byte(`C:\School\writer.exe`)) {
 					t.Fatalf("baseline-only policy = %q, error = %v", baselineOnly, err)
 				}
-				revoked, err := build(map[string][]string{child: {"unregistered"}})
+				revoked, err := build(map[string][]string{child: {"unregistered"}}, nil)
 				if err != nil || !bytes.Equal(revoked, baselineOnly) {
 					t.Errorf("updated grants = %q, error = %v, want no app grants after writer expires", revoked, err)
 				}
@@ -253,7 +279,7 @@ func TestRunLaunchPolicyBrokerLoadsConfigBeforeServing(t *testing.T) {
 					{},
 					{child: {"writer"}, "S-1-5-21-100-200-300-1002": {"writer"}},
 				} {
-					if policy, err := build(grants); err == nil || len(policy) != 0 {
+					if policy, err := build(grants, nil); err == nil || len(policy) != 0 {
 						t.Errorf("grants %v produced policy %q, error = %v, want rejection", grants, policy, err)
 					}
 				}

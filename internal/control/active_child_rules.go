@@ -325,6 +325,36 @@ type ChildAppRuleEdit struct {
 	App              AppRuleInput
 }
 
+// PrepareChildAppRuleEdit validates an edit and returns the proposed registry.
+func PrepareChildAppRuleEdit(
+	registry *managedapps.Registry,
+	request ChildAppRuleEdit,
+) (*managedapps.Registry, error) {
+	current, err := readChildRules(registry.Profile, request.ChildID)
+	if err != nil {
+		return nil, err
+	}
+	if request.ExpectedRevision == "" {
+		return nil, errors.New("expected rule revision is required")
+	}
+	if request.ExpectedRevision != current.Revision {
+		return nil, ErrChildRulesConflict
+	}
+
+	profile, found := registry.Profile(request.ChildID)
+	if !found {
+		return nil, ErrChildRulesNotFound
+	}
+	app, err := buildChildApp(profile, request.App)
+	if err != nil {
+		return nil, err
+	}
+	return replaceChildApp(registry, appLimitKey{
+		childID: request.ChildID,
+		appID:   request.App.ID,
+	}, app)
+}
+
 // EditChildAppRule saves and publishes an edited stored app.
 func (r *ActiveChildRules) EditChildAppRule(
 	request ChildAppRuleEdit,

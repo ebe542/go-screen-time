@@ -32,6 +32,7 @@ type launchControlOptions struct {
 	readBrokerRules     func(context.Context) ([]managedapps.ChildProfile, error)
 	updateBrokerLimit   func(context.Context, control.AppLimitUpdate) (control.ChildRules, error)
 	createBrokerApp     func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error)
+	editBrokerApp       func(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error)
 }
 
 // RunWithReadiness starts the configured pipes and reports when they are open.
@@ -100,6 +101,19 @@ func RunWithLaunchBroker(
 			requestCtx, cancelRequest := context.WithTimeout(ctx, 10*time.Second)
 			defer cancelRequest()
 			return sender.SendLaunchPolicyCreateAppRule(requestCtx, request)
+		}
+		launch.editBrokerApp = func(ctx context.Context, request control.ChildAppRuleEdit) (control.ChildRules, error) {
+			dialCtx, cancelDial := context.WithTimeout(ctx, 5*time.Second)
+			sender, err := observationpipe.Dial(dialCtx, brokerPipe)
+			cancelDial()
+			if err != nil {
+				return control.ChildRules{}, fmt.Errorf("connect to launch policy broker: %w", err)
+			}
+			defer sender.Close()
+
+			requestCtx, cancelRequest := context.WithTimeout(ctx, 10*time.Second)
+			defer cancelRequest()
+			return sender.SendLaunchPolicyEditAppRule(requestCtx, request)
 		}
 	}
 	return runWithParentPipe(
@@ -292,8 +306,8 @@ func runWithParentPipe(
 	if launch != nil && launch.brokerPipe != "" {
 		updater = newMonitoredLaunchGrantUpdater(
 			intake,
-			controller.BuildMonitoredLaunchGrants,
-			func(ctx context.Context, grants map[string][]string) error {
+			controller.BuildMonitoredLaunchGrantSnapshot,
+			func(ctx context.Context, snapshot control.LaunchGrantSnapshot) error {
 				dialCtx, cancelDial := context.WithTimeout(ctx, 5*time.Second)
 				sender, err := observationpipe.Dial(dialCtx, launch.brokerPipe)
 				cancelDial()
@@ -304,7 +318,7 @@ func runWithParentPipe(
 
 				requestCtx, cancelRequest := context.WithTimeout(ctx, 2*time.Minute+15*time.Second)
 				defer cancelRequest()
-				return sender.BuildLaunchPolicyGrants(requestCtx, grants)
+				return sender.BuildVersionedLaunchPolicyGrants(requestCtx, snapshot.Grants, snapshot.Revisions)
 			},
 		)
 
@@ -435,6 +449,13 @@ func runWithParentPipe(
 			reports = reports.WithChildAppRuleCreation(func(request control.ChildAppRuleCreate) (control.ChildRules, error) {
 				return writeRules(func(ctx context.Context) (control.ChildRules, error) {
 					return launch.createBrokerApp(ctx, request)
+				})
+			})
+		}
+		if launch.editBrokerApp != nil {
+			reports = reports.WithChildAppRuleEditing(func(request control.ChildAppRuleEdit) (control.ChildRules, error) {
+				return writeRules(func(ctx context.Context) (control.ChildRules, error) {
+					return launch.editBrokerApp(ctx, request)
 				})
 			})
 		}

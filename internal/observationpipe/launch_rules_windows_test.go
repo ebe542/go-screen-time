@@ -15,6 +15,15 @@ import (
 )
 
 func TestLaunchPolicyCreateAppRuleAuthenticatesBothPeers(t *testing.T) {
+	testLaunchPolicyAppRuleWriteAuthenticatesBothPeers(t, false)
+}
+
+func TestLaunchPolicyEditAppRuleAuthenticatesBothPeers(t *testing.T) {
+	testLaunchPolicyAppRuleWriteAuthenticatesBothPeers(t, true)
+}
+
+func testLaunchPolicyAppRuleWriteAuthenticatesBothPeers(t *testing.T, edit bool) {
+	t.Helper()
 	const child = "S-1-5-21-100-200-300-1001"
 	const game = `C:\Games\game.exe`
 	limit := int64(20)
@@ -55,8 +64,14 @@ func TestLaunchPolicyCreateAppRuleAuthenticatesBothPeers(t *testing.T) {
 				verified = true
 				return tt.verifyErr
 			}
+			send := func() (control.ChildRules, error) {
+				if edit {
+					return sender.sendLaunchPolicyEditAppRule(ctx, control.ChildAppRuleEdit(request), verify)
+				}
+				return sender.sendLaunchPolicyCreateAppRule(ctx, request, verify)
+			}
 			if tt.verifyErr != nil {
-				got, err := sender.sendLaunchPolicyCreateAppRule(ctx, request, verify)
+				got, err := send()
 				if !verified || !errors.Is(err, tt.verifyErr) || !reflect.DeepEqual(got, control.ChildRules{}) {
 					t.Fatalf("verified = %t, rules = %+v, error = %v, want the verification error", verified, got, err)
 				}
@@ -70,24 +85,35 @@ func TestLaunchPolicyCreateAppRuleAuthenticatesBothPeers(t *testing.T) {
 
 			done := make(chan error, 1)
 			calls := 0
+			record := func(got control.ChildAppRuleCreate) (control.ChildRules, error) {
+				calls++
+				if !reflect.DeepEqual(got, request) {
+					t.Errorf("app rule request = %+v, want %+v", got, request)
+				}
+				return created, tt.createErr
+			}
+			var createApp func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error)
+			var editApp func(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error)
+			if edit {
+				editApp = func(_ context.Context, got control.ChildAppRuleEdit) (control.ChildRules, error) {
+					return record(control.ChildAppRuleCreate(got))
+				}
+			} else {
+				createApp = func(_ context.Context, got control.ChildAppRuleCreate) (control.ChildRules, error) {
+					return record(got)
+				}
+			}
 			go func() {
 				err := receiver.serveLaunchPolicyOperationWithRules(ctx,
 					func(ctx context.Context) ([]byte, error) {
 						payload, err := readFrame(ctx, receiver.conn)
 						return payload, errors.Join(err, tt.authErr)
 					},
-					nil, true, nil, nil, nil, nil,
-					func(_ context.Context, got control.ChildAppRuleCreate) (control.ChildRules, error) {
-						calls++
-						if !reflect.DeepEqual(got, request) {
-							t.Errorf("create request = %+v, want %+v", got, request)
-						}
-						return created, tt.createErr
-					})
+					nil, true, nil, nil, nil, nil, createApp, editApp)
 				_ = receiver.Close()
 				done <- err
 			}()
-			got, err := sender.sendLaunchPolicyCreateAppRule(ctx, request, verify)
+			got, err := send()
 			select {
 			case serverErr := <-done:
 				if !verified {
@@ -96,13 +122,13 @@ func TestLaunchPolicyCreateAppRuleAuthenticatesBothPeers(t *testing.T) {
 				if tt.authErr != nil {
 					if !errors.Is(serverErr, tt.authErr) || calls != 0 || err == nil ||
 						!reflect.DeepEqual(got, control.ChildRules{}) {
-						t.Fatalf("server error = %v, calls = %d, client rules = %+v, client error = %v, want rejection before create",
+						t.Fatalf("server error = %v, calls = %d, client rules = %+v, client error = %v, want rejection before write",
 							serverErr, calls, got, err)
 					}
 					return
 				}
 				if serverErr != nil || calls != 1 {
-					t.Fatalf("server error = %v, calls = %d, want one handled create request", serverErr, calls)
+					t.Fatalf("server error = %v, calls = %d, want one handled write request", serverErr, calls)
 				}
 				want := created
 				if tt.createErr != nil {
@@ -112,7 +138,7 @@ func TestLaunchPolicyCreateAppRuleAuthenticatesBothPeers(t *testing.T) {
 					t.Fatalf("rules = %+v, error = %v, want rules %+v and error %v", got, err, want, tt.createErr)
 				}
 			case <-ctx.Done():
-				t.Fatal("broker did not finish handling the create request")
+				t.Fatal("broker did not finish handling the write request")
 			}
 		})
 	}
@@ -166,7 +192,7 @@ func TestSendLaunchPolicyAppLimitUpdateVerifiesBrokerAndChecksReply(t *testing.T
 							t.Errorf("update = %+v, want %+v", got, request)
 						}
 						return updated, tt.updateErr
-					}, nil)
+					}, nil, nil)
 				_ = receiver.Close()
 				served <- err
 			}()
@@ -232,7 +258,7 @@ func TestLaunchPolicyAppLimitUpdateRequiresAuthentication(t *testing.T) {
 							t.Errorf("update = %+v, want %+v", got, request)
 						}
 						return updated, tt.updateErr
-					}, nil)
+					}, nil, nil)
 				_ = receiver.Close()
 				done <- err
 			}()
@@ -366,6 +392,7 @@ func TestLaunchPolicyRulesShareImportListener(t *testing.T) {
 			defer listener.Close()
 
 			profiles := []managedapps.ChildProfile{{SID: child}}
+			revisions := map[string]string{child: "test-revision"}
 			var load func(context.Context) ([]managedapps.ChildProfile, error)
 			if withRules {
 				load = func(context.Context) ([]managedapps.ChildProfile, error) { return profiles, nil }
@@ -376,8 +403,13 @@ func TestLaunchPolicyRulesShareImportListener(t *testing.T) {
 					func(ctx context.Context, receiver *Receiver) ([]byte, error) {
 						return readFrame(ctx, receiver.conn)
 					},
-					func(context.Context, map[string][]string) error { return nil },
-					nil, nil, load, nil, nil, nil)
+					func(_ context.Context, _ map[string][]string, got map[string]string) error {
+						if !reflect.DeepEqual(got, revisions) {
+							return fmt.Errorf("grant revisions = %v, want %v", got, revisions)
+						}
+						return nil
+					},
+					nil, nil, load, nil, nil, nil, nil)
 			}()
 
 			client, err := Dial(ctx, name)
@@ -415,7 +447,7 @@ func TestLaunchPolicyRulesShareImportListener(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer grantClient.Close()
-			if err := grantClient.buildLaunchPolicyGrants(ctx, map[string][]string{child: {}}, func() error { return nil }); err != nil {
+			if err := grantClient.sendLaunchPolicyGrants(ctx, map[string][]string{child: {}}, revisions, func() error { return nil }); err != nil {
 				t.Fatalf("grant request on the same listener: %v", err)
 			}
 			cancel()
@@ -470,7 +502,7 @@ func TestLaunchPolicyRulesDispatchRequiresAuthentication(t *testing.T) {
 					func(context.Context) ([]managedapps.ChildProfile, error) {
 						calls++
 						return profiles, nil
-					}, nil, nil)
+					}, nil, nil, nil)
 				_ = receiver.Close()
 				done <- err
 			}()

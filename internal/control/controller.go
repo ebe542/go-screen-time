@@ -153,8 +153,40 @@ func (c *Controller) BuildMonitoredLaunchGrants(
 	at time.Time,
 	monitoredChildSID string,
 ) (map[string][]string, error) {
+	return c.buildMonitoredLaunchGrants(c.activeRules.Registry(), at, monitoredChildSID)
+}
+
+// LaunchGrantSnapshot pairs app grants with the child rule revisions used to calculate them.
+type LaunchGrantSnapshot struct {
+	Grants    map[string][]string `json:"grants"`
+	Revisions map[string]string   `json:"revisions,omitempty"`
+}
+
+// BuildMonitoredLaunchGrantSnapshot computes grants and revisions from one active registry.
+func (c *Controller) BuildMonitoredLaunchGrantSnapshot(at time.Time, monitoredChildSID string) (LaunchGrantSnapshot, error) {
+	registry := c.activeRules.Registry()
+	grants, err := c.buildMonitoredLaunchGrants(registry, at, monitoredChildSID)
+	if err != nil {
+		return LaunchGrantSnapshot{}, err
+	}
+	revisions := make(map[string]string, len(grants))
+	for childID := range grants {
+		rules, err := readChildRules(registry.Profile, childID)
+		if err != nil {
+			return LaunchGrantSnapshot{}, err
+		}
+		revisions[childID] = rules.Revision
+	}
+	return LaunchGrantSnapshot{Grants: grants, Revisions: revisions}, nil
+}
+
+func (c *Controller) buildMonitoredLaunchGrants(
+	registry *managedapps.Registry,
+	at time.Time,
+	monitoredChildSID string,
+) (map[string][]string, error) {
 	return managedapps.BuildMonitoredLaunchGrants(
-		c.activeRules.Registry(),
+		registry,
 		c.store,
 		at,
 		func(childID string) time.Time {

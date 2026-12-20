@@ -63,6 +63,9 @@ func TestParentPipeWritesBrokerAppRules(t *testing.T) {
 				createBrokerApp: func(_ context.Context, request control.ChildAppRuleCreate) (control.ChildRules, error) {
 					return brokerRules.CreateChildAppRule(request, func(policy.StoredAppRule) error { return nil })
 				},
+				editBrokerApp: func(_ context.Context, request control.ChildAppRuleEdit) (control.ChildRules, error) {
+					return brokerRules.EditChildAppRule(request, func(policy.StoredAppRule) error { return nil })
+				},
 			})
 	}()
 	defer func() {
@@ -171,6 +174,26 @@ func TestParentPipeWritesBrokerAppRules(t *testing.T) {
 	create["app"] = control.AppRuleInput{ID: "another", ExecutablePaths: []string{`C:\School\another.exe`}}
 	if got := exchange(create); got.Status != "rules_conflict" || got.Rules != nil {
 		t.Fatalf("stale create = %+v, want a revision conflict", got)
+	}
+
+	const newWriterPath = `C:\School\writer-new.exe`
+	edit := map[string]any{
+		"action": "edit_child_app_rule", "child_id": child, "expected_revision": created.Rules.Revision,
+		"app": control.AppRuleInput{ID: "writer", ExecutablePaths: []string{newWriterPath}},
+	}
+	edited := exchange(edit)
+	if edited.Status != "ok" || edited.Rules == nil || edited.Rules.Revision == "" ||
+		edited.Rules.Revision == created.Rules.Revision {
+		t.Fatalf("edit = %+v, want rules with a new revision", edited)
+	}
+	got = exchange(read)
+	if got.Status != "ok" || got.Rules == nil || got.Rules.Revision != edited.Rules.Revision ||
+		len(got.Rules.Apps) != 2 || got.Rules.Apps[1].ID != "writer" ||
+		len(got.Rules.Apps[1].ExecutablePaths) != 1 || got.Rules.Apps[1].ExecutablePaths[0] != newWriterPath {
+		t.Fatalf("active rules = %+v, want the new revision and edited writer path", got)
+	}
+	if got := exchange(edit); got.Status != "rules_conflict" || got.Rules != nil {
+		t.Fatalf("stale edit = %+v, want a revision conflict", got)
 	}
 }
 

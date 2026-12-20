@@ -14,7 +14,7 @@ func TestLaunchPolicyGrantHandlerConfirmsOnlySavedImports(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "launch-policy.json")
 	backend := &testLaunchPolicyBackend{local: stateTestEmptyPolicy, effective: stateTestEmptyPolicy}
 	invalidGrants := errors.New("unknown app ID")
-	build := func(grants map[string][]string) ([]byte, error) {
+	build := func(grants map[string][]string, _ map[string]string) ([]byte, error) {
 		apps := grants[child]
 		if len(apps) != 1 || apps[0] != "writer" {
 			return nil, invalidGrants
@@ -26,7 +26,7 @@ func TestLaunchPolicyGrantHandlerConfirmsOnlySavedImports(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := handle(ctx, map[string][]string{child: {"unknown"}}); !errors.Is(err, invalidGrants) {
+	if err := handle(ctx, map[string][]string{child: {"unknown"}}, nil); !errors.Is(err, invalidGrants) {
 		t.Fatalf("invalid request error = %v, want %v", err, invalidGrants)
 	}
 	if len(backend.writes) != 0 {
@@ -36,7 +36,7 @@ func TestLaunchPolicyGrantHandlerConfirmsOnlySavedImports(t *testing.T) {
 		t.Fatalf("journal after invalid request = (%+v, %v), want initial confirmed state", got, err)
 	}
 
-	if err := handle(ctx, map[string][]string{child: {"writer"}}); err != nil {
+	if err := handle(ctx, map[string][]string{child: {"writer"}}, nil); err != nil {
 		t.Fatalf("apply valid grants: %v", err)
 	}
 	if backend.effective != stateTestCandidate || len(backend.writes) != 1 {
@@ -70,7 +70,7 @@ func TestLaunchPolicyGrantHandlerRejectsInvalidStartupState(t *testing.T) {
 				}
 			}
 			backend := &testLaunchPolicyBackend{local: tt.local, effective: tt.effective}
-			handle, err := newLaunchPolicyGrantHandler(context.Background(), backend, path, func(map[string][]string) ([]byte, error) {
+			handle, err := newLaunchPolicyGrantHandler(context.Background(), backend, path, func(map[string][]string, map[string]string) ([]byte, error) {
 				t.Error("startup called the grant builder")
 				return nil, errors.New("unexpected candidate build")
 			})

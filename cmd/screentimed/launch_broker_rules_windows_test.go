@@ -13,6 +13,99 @@ import (
 	"github.com/ebe542/go-screen-time/internal/storage/sqlite"
 )
 
+func TestEditBrokerAppRulePersistsOnlyValidCurrentChanges(t *testing.T) {
+	const child = "S-1-5-21-100-200-300-1001"
+	const writer = `C:\School\writer.exe`
+	const replacementPath = `C:\School\writer-new.exe`
+	const game = `C:\Games\game.exe`
+	baseline := []string{`%WINDIR%\explorer.exe`}
+	profiles := []managedapps.ChildProfile{{
+		SID:         child,
+		DailyBudget: &policy.DailyBudget{WeekdayLimit: time.Hour, WeekendLimit: time.Hour},
+		Apps: []managedapps.App{
+			{ID: "writer", ExecutablePaths: []string{writer}},
+			{ID: "game", ExecutablePaths: []string{game}},
+		},
+	}, {SID: "S-1-5-21-100-200-300-1002"}}
+	path := filepath.Join(t.TempDir(), "rules.db")
+	db, err := sqlite.OpenRuleDatabase(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.ImportProfiles(profiles); err != nil {
+		t.Fatal(err)
+	}
+	registry, err := managedapps.NewRegistry(profiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := control.NewActiveChildRules(registry, nil).ChildRules(child)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	limit := int64(15)
+	request := control.ChildAppRuleEdit{
+		ChildID: child, ExpectedRevision: before.Revision,
+		App: control.AppRuleInput{
+			ID: "writer", ExecutablePaths: []string{replacementPath},
+			Policy: &control.AppTimePolicyInput{
+				AppLimitMinutes: &limit,
+				WeekdayWindows:  []control.ChildUsageWindow{{Start: "15:00", End: "19:00"}},
+			},
+		},
+	}
+	edited, err := editBrokerAppRule(db, baseline, request)
+	if err != nil || edited.Revision == "" || edited.Revision == before.Revision ||
+		len(edited.Apps) != 2 || edited.Apps[0].ID != "writer" {
+		t.Fatalf("edit = %+v, error = %v, want the same app ID and a new revision", edited, err)
+	}
+	saved, err := sqlite.ReadRuleProfiles(path)
+	if err != nil || len(saved) != 2 || len(saved[0].Apps) != 2 {
+		t.Fatalf("saved profiles = %+v, error = %v, want two profiles and both apps", saved, err)
+	}
+	app := saved[0].Apps[0]
+	if app.ID != "writer" || !reflect.DeepEqual(app.ExecutablePaths, []string{replacementPath}) ||
+		app.Policy == nil || app.Policy.AppLimit == nil || app.Policy.AppLimit.Limit != 15*time.Minute ||
+		len(app.Policy.Schedule.WeekdayWindows) != 1 {
+		t.Fatalf("stored app = %+v, want the replacement path, limit, and usage window", app)
+	}
+	start, end := app.Policy.Schedule.WeekdayWindows[0].ClockBounds()
+	if start != "15:00" || end != "19:00" ||
+		!reflect.DeepEqual(saved[0].Apps[1], profiles[0].Apps[1]) || !reflect.DeepEqual(saved[1], profiles[1]) {
+		t.Fatalf("stored profiles = %+v, want the edited window and unchanged other entries", saved)
+	}
+
+	for _, tt := range []struct {
+		name     string
+		id       string
+		path     string
+		revision string
+		wantErr  error
+	}{
+		{name: "stale revision", id: "writer", path: writer, revision: before.Revision, wantErr: control.ErrChildRulesConflict},
+		{name: "unknown app ID", id: "missing", path: writer, revision: edited.Revision},
+		{name: "duplicate path", id: "writer", path: `c:\games\GAME.EXE`, revision: edited.Revision},
+		{name: "wildcard path", id: "writer", path: `C:\School\*.exe`, revision: edited.Revision},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rejected := request
+			rejected.ExpectedRevision = tt.revision
+			rejected.App.ID = tt.id
+			rejected.App.ExecutablePaths = []string{tt.path}
+			_, err := editBrokerAppRule(db, baseline, rejected)
+			if err == nil || (tt.wantErr != nil && !errors.Is(err, tt.wantErr)) {
+				t.Fatalf("edit error = %v, want rejection (%v)", err, tt.wantErr)
+			}
+			got, err := db.Profiles()
+			if err != nil || !reflect.DeepEqual(got, saved) {
+				t.Fatalf("profiles after rejected edit = %+v, error = %v, want the last accepted snapshot", got, err)
+			}
+		})
+	}
+}
+
 func TestCreateBrokerAppRulePersistsOnlyValidCurrentChanges(t *testing.T) {
 	const child = "S-1-5-21-100-200-300-1001"
 	const writer = `C:\School\writer.exe`

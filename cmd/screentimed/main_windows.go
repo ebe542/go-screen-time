@@ -123,14 +123,15 @@ func main() {
 					func(
 						ctx context.Context,
 						ready func(),
-						build func(map[string][]string) ([]byte, error),
+						build func(map[string][]string, map[string]string) ([]byte, error),
 						closeApps func(context.Context, observationpipe.HelperLossCloseRequest) error,
 						restartHelper func(context.Context, observationpipe.HelperRestartRequest) error,
 						readRules func(context.Context) ([]managedapps.ChildProfile, error),
 						updateLimit func(context.Context, control.AppLimitUpdate) (control.ChildRules, error),
 						createApp func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error),
+						editApp func(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error),
 					) error {
-						return serveLaunchBrokerImports(ctx, ready, *brokerJournal, build, closeApps, restartHelper, readRules, updateLimit, createApp)
+						return serveLaunchBrokerImports(ctx, ready, *brokerJournal, build, closeApps, restartHelper, readRules, updateLimit, createApp, editApp)
 					},
 					startWindowsHelperLossClose,
 					startWindowsHelperRestart,
