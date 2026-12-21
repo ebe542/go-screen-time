@@ -76,96 +76,155 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	var sender *observationpipe.Sender
 	if *pipeName != "" {
-		dialCtx, cancelDial := context.WithTimeout(ctx, 5*time.Second)
-		connected, err := observationpipe.Dial(dialCtx, *pipeName)
-		cancelDial()
-		if err != nil {
+		if err := observationpipe.ValidateLocalPipeName(*pipeName); err != nil {
 			return err
 		}
-		sender = connected
-		defer sender.Close()
 	}
 
 	output := json.NewEncoder(os.Stdout)
-	closeTracker := newBlockedCloseTracker(10 * time.Second)
-	err := sessionobserver.RunWindowsMonitorWithTarget(ctx, func(
-		observation tracking.Observation,
-		target sessionobserver.WindowTarget,
-		readErr error,
-	) error {
-		if readErr != nil {
-			log.Printf("foreground observation: %v", readErr)
-		}
+	monitor := func(ctx context.Context, sender *observationpipe.Sender) (bool, error) {
+		closeTracker := newBlockedCloseTracker(10 * time.Second)
+		retry := false
+		err := sessionobserver.RunWindowsMonitorWithTarget(ctx, func(
+			observation tracking.Observation,
+			target sessionobserver.WindowTarget,
+			readErr error,
+		) error {
+			if readErr != nil {
+				log.Printf("foreground observation: %v", readErr)
+			}
 
-		if sender != nil {
-			exchangeCtx, cancelExchange := context.WithTimeout(ctx, 5*time.Second)
-			defer cancelExchange()
+			if sender != nil {
+				exchangeCtx, cancelExchange := context.WithTimeout(ctx, 5*time.Second)
+				defer cancelExchange()
 
-			if err := sender.Send(exchangeCtx, observation); err != nil {
-				return err
+				if err := sender.Send(exchangeCtx, observation); err != nil {
+					retry = true
+					return err
+				}
+				decision, err := sender.ReadDecision(exchangeCtx)
+				if err != nil {
+					retry = true
+					return err
+				}
+				if err := closeTracker.closeBlockedWindow(
+					decision.Access,
+					target,
+					time.Now(),
+					sender.VerifyGoScreenTimeService,
+					func() (sessionobserver.WindowTarget, error) {
+						current, err := (sessionobserver.WindowsForegroundSource{}).ForegroundProcess()
+						return current.Target, err
+					},
+					sessionobserver.InspectWindowForClose,
+					sessionobserver.WindowStillBelongsToProcess,
+					sessionobserver.RequestWindowClose,
+				); err != nil {
+					log.Printf("request close for blocked window: %v", err)
+				}
+				if err := notifyAdvanceWarning(
+					decision.Warning,
+					observation.ExecutablePath,
+					func() error {
+						return sender.VerifyGoScreenTimeService()
+					},
+					func(appName string, remaining time.Duration) error {
+						log.Printf("advance warning: %s in %s", decision.Warning.Reason, remaining)
+						return showWarningToast(ctx, appName, remaining)
+					},
+				); err != nil {
+					log.Printf("advance warning notification: %v", err)
+				}
+				return nil
 			}
-			decision, err := sender.ReadDecision(exchangeCtx)
-			if err != nil {
-				return err
-			}
-			if err := closeTracker.closeBlockedWindow(
-				decision.Access,
-				target,
-				time.Now(),
-				sender.VerifyGoScreenTimeService,
-				func() (sessionobserver.WindowTarget, error) {
-					current, err := (sessionobserver.WindowsForegroundSource{}).ForegroundProcess()
-					return current.Target, err
-				},
-				sessionobserver.InspectWindowForClose,
-				sessionobserver.WindowStillBelongsToProcess,
-				sessionobserver.RequestWindowClose,
-			); err != nil {
-				log.Printf("request close for blocked window: %v", err)
-			}
-			if err := notifyAdvanceWarning(
-				decision.Warning,
-				observation.ExecutablePath,
-				func() error {
-					return sender.VerifyGoScreenTimeService()
-				},
-				func(appName string, remaining time.Duration) error {
-					log.Printf("advance warning: %s in %s", decision.Warning.Reason, remaining)
-					return showWarningToast(ctx, appName, remaining)
-				},
-			); err != nil {
-				log.Printf("advance warning notification: %v", err)
-			}
-			return nil
-		}
 
-		line := struct {
-			tracking.Observation
-			Status     string `json:"status"`
-			MediaUsage string `json:"media_usage,omitempty"`
-		}{
-			Observation: observation,
-			Status:      statusName(observation.State),
-		}
-
-		if diagnostic != nil {
-			used, err := diagnostic.Observe(observation)
-			if err != nil {
-				return err
+			line := struct {
+				tracking.Observation
+				Status     string `json:"status"`
+				MediaUsage string `json:"media_usage,omitempty"`
+			}{
+				Observation: observation,
+				Status:      statusName(observation.State),
 			}
-			line.MediaUsage = used.String()
-		}
-		if *headless {
-			return nil
-		}
-		return output.Encode(line)
-	})
+
+			if diagnostic != nil {
+				used, err := diagnostic.Observe(observation)
+				if err != nil {
+					return err
+				}
+				line.MediaUsage = used.String()
+			}
+			if *headless {
+				return nil
+			}
+			return output.Encode(line)
+		})
+		return retry, err
+	}
+
+	var err error
+	if *pipeName == "" {
+		_, err = monitor(ctx, nil)
+	} else {
+		err = runObservationPipe(ctx, 2*time.Second, func(ctx context.Context) (*observationpipe.Sender, error) {
+			dialCtx, cancelDial := context.WithTimeout(ctx, 5*time.Second)
+			defer cancelDial()
+			return observationpipe.Dial(dialCtx, *pipeName)
+		}, monitor)
+	}
 	if errors.Is(err, context.Canceled) {
 		return nil
 	}
 	return err
+}
+
+func runObservationPipe[Sender interface{ Close() error }](
+	ctx context.Context,
+	retryDelay time.Duration,
+	dial func(context.Context) (Sender, error),
+	monitor func(context.Context, Sender) (retry bool, err error),
+) error {
+	return runObservationReconnectLoop(ctx, retryDelay, func(ctx context.Context) (bool, error) {
+		sender, err := dial(ctx)
+		if err != nil {
+			return true, err
+		}
+		defer sender.Close()
+
+		return monitor(ctx, sender)
+	})
+}
+
+func runObservationReconnectLoop(
+	ctx context.Context,
+	retryDelay time.Duration,
+	runConnection func(context.Context) (retry bool, err error),
+) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		retry, err := runConnection(ctx)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if !retry {
+			return err
+		}
+		if err != nil {
+			log.Printf("observation connection: %v", err)
+		}
+
+		timer := time.NewTimer(retryDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
 }
 
 func statusName(state tracking.ObservationState) string {

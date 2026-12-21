@@ -297,7 +297,7 @@ Configure the Windows Service Control Manager to start `GoScreenTime` automatica
 
 Create the Start menu shortcut with AppUserModelID `GoScreenTime.SessionHelper` for each child account. The installation or sign-in setup should verify the shortcut and repair it if it is missing or points to an outdated helper. Repeating the setup should keep a single shortcut. Verify the setup by rebooting, signing in as a child, and checking that a previously exhausted limit still applies without manually starting either program. Remove the test shortcut and verify that the setup restores it and that a warning toast appears.
 
-The installed helper still must start at child sign-in and reconnect when the observation service restarts. The broker-backed launch policy and optional close fallback are described under [executable launch control](#executable-launch-control).
+When started with `-pipe`, the helper retries if the observation service is unavailable or the connection closes during an exchange. After connecting, it starts a fresh foreground monitor. In the Windows 11 VM, the same helper process delivered observations after a delayed service start and again after the observation service restarted. Automatic helper startup at child sign-in is still required. The broker-backed launch policy and optional close fallback are described under [executable launch control](#executable-launch-control).
 
 ### Update or diagnose an existing service
 
