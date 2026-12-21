@@ -86,6 +86,28 @@ func NewActiveChildRulesWithOverrides(
 	return rules, nil
 }
 
+// PrepareChildAppRuleDelete validates a deletion and returns the proposed registry.
+func PrepareChildAppRuleDelete(
+	registry *managedapps.Registry,
+	request ChildAppRuleDelete,
+) (*managedapps.Registry, error) {
+	current, err := readChildRules(registry.Profile, request.ChildID)
+	if err != nil {
+		return nil, err
+	}
+	if request.ExpectedRevision == "" {
+		return nil, errors.New("expected rule revision is required")
+	}
+	if request.ExpectedRevision != current.Revision {
+		return nil, ErrChildRulesConflict
+	}
+
+	return withoutChildApp(registry, appLimitKey{
+		childID: request.ChildID,
+		appID:   request.AppID,
+	})
+}
+
 // CreateChildAppRule saves a new app and publishes the updated registry.
 func (r *ActiveChildRules) CreateChildAppRule(
 	request ChildAppRuleCreate,

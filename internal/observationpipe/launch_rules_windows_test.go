@@ -14,6 +14,73 @@ import (
 	"github.com/ebe542/go-screen-time/internal/managedapps"
 )
 
+func TestLaunchPolicyDeleteAppRuleRequiresAuthentication(t *testing.T) {
+	request := control.ChildAppRuleDelete{
+		ChildID: "S-1-5-21-100-200-300-1001", AppID: "game", ExpectedRevision: "before",
+	}
+	deleted := control.ChildRules{
+		ChildID: request.ChildID, Revision: "after",
+		Apps: []control.ChildAppRule{{ID: "writer", ExecutablePaths: []string{`C:\School\writer.exe`}}},
+	}
+	authErr := errors.New("test client identity rejected")
+	for _, tt := range []struct {
+		name      string
+		authErr   error
+		deleteErr error
+	}{
+		{name: "accepted"},
+		{name: "revision conflict", deleteErr: control.ErrChildRulesConflict},
+		{name: "unauthenticated", authErr: authErr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			sender, receiver := connectTestPipe(t, ctx)
+			done := make(chan error, 1)
+			calls := 0
+			go func() {
+				err := receiver.serveLaunchPolicyOperationWithRules(ctx,
+					func(ctx context.Context) ([]byte, error) {
+						payload, err := readFrame(ctx, receiver.conn)
+						return payload, errors.Join(err, tt.authErr)
+					},
+					nil, true, nil, nil, nil, nil, nil, nil,
+					func(_ context.Context, got control.ChildAppRuleDelete) (control.ChildRules, error) {
+						calls++
+						if got != request {
+							t.Errorf("delete request = %+v, want %+v", got, request)
+						}
+						return deleted, tt.deleteErr
+					})
+				_ = receiver.Close()
+				done <- err
+			}()
+			got, err := sender.sendLaunchPolicyDeleteAppRule(ctx, request, func() error { return nil })
+			select {
+			case serverErr := <-done:
+				if tt.authErr != nil {
+					if !errors.Is(serverErr, tt.authErr) || calls != 0 || err == nil ||
+						!reflect.DeepEqual(got, control.ChildRules{}) {
+						t.Fatalf("server error = %v, calls = %d, client rules = %+v, client error = %v, want rejection before delete",
+							serverErr, calls, got, err)
+					}
+					return
+				}
+				want := deleted
+				if tt.deleteErr != nil {
+					want = control.ChildRules{}
+				}
+				if serverErr != nil || calls != 1 || !errors.Is(err, tt.deleteErr) || !reflect.DeepEqual(got, want) {
+					t.Fatalf("server error = %v, calls = %d, rules = %+v, error = %v, want rules %+v and error %v",
+						serverErr, calls, got, err, want, tt.deleteErr)
+				}
+			case <-ctx.Done():
+				t.Fatal("broker did not finish handling the delete request")
+			}
+		})
+	}
+}
+
 func TestLaunchPolicyCreateAppRuleAuthenticatesBothPeers(t *testing.T) {
 	testLaunchPolicyAppRuleWriteAuthenticatesBothPeers(t, false)
 }
@@ -109,7 +176,7 @@ func testLaunchPolicyAppRuleWriteAuthenticatesBothPeers(t *testing.T, edit bool)
 						payload, err := readFrame(ctx, receiver.conn)
 						return payload, errors.Join(err, tt.authErr)
 					},
-					nil, true, nil, nil, nil, nil, createApp, editApp)
+					nil, true, nil, nil, nil, nil, createApp, editApp, nil)
 				_ = receiver.Close()
 				done <- err
 			}()
@@ -192,7 +259,7 @@ func TestSendLaunchPolicyAppLimitUpdateVerifiesBrokerAndChecksReply(t *testing.T
 							t.Errorf("update = %+v, want %+v", got, request)
 						}
 						return updated, tt.updateErr
-					}, nil, nil)
+					}, nil, nil, nil)
 				_ = receiver.Close()
 				served <- err
 			}()
@@ -258,7 +325,7 @@ func TestLaunchPolicyAppLimitUpdateRequiresAuthentication(t *testing.T) {
 							t.Errorf("update = %+v, want %+v", got, request)
 						}
 						return updated, tt.updateErr
-					}, nil, nil)
+					}, nil, nil, nil)
 				_ = receiver.Close()
 				done <- err
 			}()
@@ -409,7 +476,7 @@ func TestLaunchPolicyRulesShareImportListener(t *testing.T) {
 						}
 						return nil
 					},
-					nil, nil, load, nil, nil, nil, nil)
+					nil, nil, load, nil, nil, nil, nil, nil)
 			}()
 
 			client, err := Dial(ctx, name)
@@ -502,7 +569,7 @@ func TestLaunchPolicyRulesDispatchRequiresAuthentication(t *testing.T) {
 					func(context.Context) ([]managedapps.ChildProfile, error) {
 						calls++
 						return profiles, nil
-					}, nil, nil, nil)
+					}, nil, nil, nil, nil)
 				_ = receiver.Close()
 				done <- err
 			}()

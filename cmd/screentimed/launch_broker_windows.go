@@ -55,6 +55,7 @@ func runLaunchPolicyBroker(
 		func(context.Context, control.AppLimitUpdate) (control.ChildRules, error),
 		func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error),
 		func(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error),
+		func(context.Context, control.ChildAppRuleDelete) (control.ChildRules, error),
 	) error,
 	startClose func(context.Context, string, string, string, []string) error,
 	startRestart func(context.Context, string, string, string, string) error,
@@ -183,6 +184,7 @@ func runLaunchPolicyBroker(
 	var updateLimit func(context.Context, control.AppLimitUpdate) (control.ChildRules, error)
 	var createApp func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error)
 	var editApp func(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error)
+	var deleteApp func(context.Context, control.ChildAppRuleDelete) (control.ChildRules, error)
 
 	if config.RulesDB != "" {
 		db, err := sqlite.OpenRuleDatabase(config.RulesDB)
@@ -215,9 +217,15 @@ func runLaunchPolicyBroker(
 			}
 			return editBrokerAppRule(db, config.Baseline, request)
 		}
+		deleteApp = func(ctx context.Context, request control.ChildAppRuleDelete) (control.ChildRules, error) {
+			if err := ctx.Err(); err != nil {
+				return control.ChildRules{}, err
+			}
+			return deleteBrokerAppRule(db, config.Baseline, request)
+		}
 	}
 
-	return serve(ctx, ready, build, closeApps, restartHelper, readRules, updateLimit, createApp, editApp)
+	return serve(ctx, ready, build, closeApps, restartHelper, readRules, updateLimit, createApp, editApp, deleteApp)
 }
 
 func closeAppsAfterHelperLoss(
@@ -291,6 +299,16 @@ func editBrokerAppRule(
 ) (control.ChildRules, error) {
 	return saveBrokerAppRule(db, baseline, request.ChildID, func(registry *managedapps.Registry) (*managedapps.Registry, error) {
 		return control.PrepareChildAppRuleEdit(registry, request)
+	})
+}
+
+func deleteBrokerAppRule(
+	db *sqlite.RuleDatabase,
+	baseline []string,
+	request control.ChildAppRuleDelete,
+) (control.ChildRules, error) {
+	return saveBrokerAppRule(db, baseline, request.ChildID, func(registry *managedapps.Registry) (*managedapps.Registry, error) {
+		return control.PrepareChildAppRuleDelete(registry, request)
 	})
 }
 

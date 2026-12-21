@@ -66,6 +66,9 @@ func TestParentPipeWritesBrokerAppRules(t *testing.T) {
 				editBrokerApp: func(_ context.Context, request control.ChildAppRuleEdit) (control.ChildRules, error) {
 					return brokerRules.EditChildAppRule(request, func(policy.StoredAppRule) error { return nil })
 				},
+				deleteBrokerApp: func(_ context.Context, request control.ChildAppRuleDelete) (control.ChildRules, error) {
+					return brokerRules.DeleteChildAppRule(request, func(string, string) error { return nil })
+				},
 			})
 	}()
 	defer func() {
@@ -194,6 +197,24 @@ func TestParentPipeWritesBrokerAppRules(t *testing.T) {
 	}
 	if got := exchange(edit); got.Status != "rules_conflict" || got.Rules != nil {
 		t.Fatalf("stale edit = %+v, want a revision conflict", got)
+	}
+
+	remove := map[string]any{
+		"action": "delete_child_app_rule", "child_id": child, "app_id": "writer",
+		"expected_revision": edited.Rules.Revision,
+	}
+	deleted := exchange(remove)
+	if deleted.Status != "ok" || deleted.Rules == nil || deleted.Rules.Revision == "" ||
+		deleted.Rules.Revision == edited.Rules.Revision {
+		t.Fatalf("delete = %+v, want rules with a new revision", deleted)
+	}
+	got = exchange(read)
+	if got.Status != "ok" || got.Rules == nil || got.Rules.Revision != deleted.Rules.Revision ||
+		len(got.Rules.Apps) != 1 || got.Rules.Apps[0].ID != "game" {
+		t.Fatalf("active rules = %+v, want only game with the new revision", got)
+	}
+	if got := exchange(remove); got.Status != "rules_conflict" || got.Rules != nil {
+		t.Fatalf("stale delete = %+v, want a revision conflict", got)
 	}
 }
 

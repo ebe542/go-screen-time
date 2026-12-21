@@ -33,6 +33,7 @@ type launchControlOptions struct {
 	updateBrokerLimit   func(context.Context, control.AppLimitUpdate) (control.ChildRules, error)
 	createBrokerApp     func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error)
 	editBrokerApp       func(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error)
+	deleteBrokerApp     func(context.Context, control.ChildAppRuleDelete) (control.ChildRules, error)
 }
 
 // RunWithReadiness starts the configured pipes and reports when they are open.
@@ -114,6 +115,19 @@ func RunWithLaunchBroker(
 			requestCtx, cancelRequest := context.WithTimeout(ctx, 10*time.Second)
 			defer cancelRequest()
 			return sender.SendLaunchPolicyEditAppRule(requestCtx, request)
+		}
+		launch.deleteBrokerApp = func(ctx context.Context, request control.ChildAppRuleDelete) (control.ChildRules, error) {
+			dialCtx, cancelDial := context.WithTimeout(ctx, 5*time.Second)
+			sender, err := observationpipe.Dial(dialCtx, brokerPipe)
+			cancelDial()
+			if err != nil {
+				return control.ChildRules{}, fmt.Errorf("connect to launch policy broker: %w", err)
+			}
+			defer sender.Close()
+
+			requestCtx, cancelRequest := context.WithTimeout(ctx, 10*time.Second)
+			defer cancelRequest()
+			return sender.SendLaunchPolicyDeleteAppRule(requestCtx, request)
 		}
 	}
 	return runWithParentPipe(
@@ -456,6 +470,13 @@ func runWithParentPipe(
 			reports = reports.WithChildAppRuleEditing(func(request control.ChildAppRuleEdit) (control.ChildRules, error) {
 				return writeRules(func(ctx context.Context) (control.ChildRules, error) {
 					return launch.editBrokerApp(ctx, request)
+				})
+			})
+		}
+		if launch.deleteBrokerApp != nil {
+			reports = reports.WithChildAppRuleDeletion(func(request control.ChildAppRuleDelete) (control.ChildRules, error) {
+				return writeRules(func(ctx context.Context) (control.ChildRules, error) {
+					return launch.deleteBrokerApp(ctx, request)
 				})
 			})
 		}

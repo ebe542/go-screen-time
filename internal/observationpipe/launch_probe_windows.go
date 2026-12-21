@@ -40,6 +40,12 @@ type launchPolicyAppRuleCreate struct {
 	App              control.AppRuleInput `json:"app"`
 }
 
+type launchPolicyAppRuleDelete struct {
+	ChildID          string `json:"child_id"`
+	AppID            string `json:"app_id"`
+	ExpectedRevision string `json:"expected_revision"`
+}
+
 type launchPolicyGrantsRequest struct {
 	Operation string                      `json:"operation"`
 	Grants    map[string][]string         `json:"grants"`
@@ -49,6 +55,7 @@ type launchPolicyGrantsRequest struct {
 	Update    *launchPolicyAppLimitUpdate `json:"update,omitempty"`
 	Create    *launchPolicyAppRuleCreate  `json:"create,omitempty"`
 	Edit      *launchPolicyAppRuleCreate  `json:"edit,omitempty"`
+	Delete    *launchPolicyAppRuleDelete  `json:"delete,omitempty"`
 }
 
 // HelperLossCloseRequest identifies the session and apps for a close attempt.
@@ -99,7 +106,7 @@ func (r *Receiver) serveLaunchPolicyOperation(
 	restartHelper func(context.Context, HelperRestartRequest) error,
 ) error {
 	return r.serveLaunchPolicyOperationWithRules(
-		ctx, readAuthenticated, withLaunchGrantRevisions(apply), reportApplyError, closeApps, restartHelper, nil, nil, nil, nil,
+		ctx, readAuthenticated, withLaunchGrantRevisions(apply), reportApplyError, closeApps, restartHelper, nil, nil, nil, nil, nil,
 	)
 }
 
@@ -123,6 +130,7 @@ func (r *Receiver) serveLaunchPolicyOperationWithRules(
 	updateAppLimit func(context.Context, control.AppLimitUpdate) (control.ChildRules, error),
 	createApp func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error),
 	editApp func(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error),
+	deleteApp func(context.Context, control.ChildAppRuleDelete) (control.ChildRules, error),
 ) error {
 	readCtx, cancelRead := context.WithTimeout(ctx, 5*time.Second)
 	payload, err := readAuthenticated(readCtx)
@@ -183,6 +191,14 @@ func (r *Receiver) serveLaunchPolicyOperationWithRules(
 		if editApp != nil && request.Edit != nil {
 			write = func(ctx context.Context) (control.ChildRules, error) {
 				return editApp(ctx, control.ChildAppRuleEdit(*request.Edit))
+			}
+		}
+		return r.serveLaunchPolicyRuleWrite(ctx, write)
+	case "delete_child_app_rule":
+		var write func(context.Context) (control.ChildRules, error)
+		if deleteApp != nil && request.Delete != nil {
+			write = func(ctx context.Context) (control.ChildRules, error) {
+				return deleteApp(ctx, control.ChildAppRuleDelete(*request.Delete))
 			}
 		}
 		return r.serveLaunchPolicyRuleWrite(ctx, write)
@@ -483,6 +499,37 @@ func (s *Sender) sendLaunchPolicyEditAppRule(
 	return s.readLaunchPolicyRuleWriteReply(ctx, edit.ChildID)
 }
 
+// SendLaunchPolicyDeleteAppRule requests deletion of an app rule from the verified broker.
+func (s *Sender) SendLaunchPolicyDeleteAppRule(
+	ctx context.Context,
+	request control.ChildAppRuleDelete,
+) (control.ChildRules, error) {
+	return s.sendLaunchPolicyDeleteAppRule(ctx, request, func() error {
+		return verifyServiceServer(s.ServerPID, func() (uint32, bool, error) {
+			return queryNamedServiceStatus(LaunchPolicyServiceName)
+		})
+	})
+}
+
+func (s *Sender) sendLaunchPolicyDeleteAppRule(
+	ctx context.Context,
+	request control.ChildAppRuleDelete,
+	verifyServer func() error,
+) (control.ChildRules, error) {
+	if err := verifyServer(); err != nil {
+		return control.ChildRules{}, fmt.Errorf("verify launch policy broker: %w", err)
+	}
+	wireDelete := launchPolicyAppRuleDelete(request)
+	frame := launchPolicyGrantsRequest{
+		Operation: "delete_child_app_rule",
+		Delete:    &wireDelete,
+	}
+	if err := writeFrame(ctx, s.conn, frame); err != nil {
+		return control.ChildRules{}, fmt.Errorf("write app rule deletion request: %w", err)
+	}
+	return s.readLaunchPolicyRuleWriteReply(ctx, request.ChildID)
+}
+
 func (s *Sender) sendLaunchPolicyAppLimitUpdate(
 	ctx context.Context,
 	update control.AppLimitUpdate,
@@ -655,6 +702,7 @@ func ServeLaunchPolicyImports(
 	updateLimit func(context.Context, control.AppLimitUpdate) (control.ChildRules, error),
 	createApp func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error),
 	editApp func(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error),
+	deleteApp func(context.Context, control.ChildAppRuleDelete) (control.ChildRules, error),
 	report func(error),
 ) error {
 	if serviceSID == nil {
@@ -665,7 +713,7 @@ func ServeLaunchPolicyImports(
 		func(ctx context.Context, receiver *Receiver) ([]byte, error) {
 			return receiver.readLaunchPolicyFrame(ctx, serviceSID)
 		},
-		apply, closeApps, restartHelper, readRules, updateLimit, createApp, editApp, report,
+		apply, closeApps, restartHelper, readRules, updateLimit, createApp, editApp, deleteApp, report,
 	)
 }
 
@@ -679,7 +727,7 @@ func serveLaunchPolicyImportsWithReader(
 	report func(error),
 ) error {
 	return serveLaunchPolicyImportsWithRulesReader(
-		ctx, listener, readAuthenticated, withLaunchGrantRevisions(apply), closeApps, restartHelper, nil, nil, nil, nil, report,
+		ctx, listener, readAuthenticated, withLaunchGrantRevisions(apply), closeApps, restartHelper, nil, nil, nil, nil, nil, report,
 	)
 }
 
@@ -694,6 +742,7 @@ func serveLaunchPolicyImportsWithRulesReader(
 	updateLimit func(context.Context, control.AppLimitUpdate) (control.ChildRules, error),
 	createApp func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error),
 	editApp func(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error),
+	deleteApp func(context.Context, control.ChildAppRuleDelete) (control.ChildRules, error),
 	report func(error),
 ) error {
 	runCtx, cancel := context.WithCancel(ctx)
@@ -736,7 +785,7 @@ func serveLaunchPolicyImportsWithRulesReader(
 				func(ctx context.Context) ([]byte, error) {
 					return readAuthenticated(ctx, receiver)
 				},
-				applySerially, true, closeApps, restartHelper, readRules, updateLimit, createApp, editApp,
+				applySerially, true, closeApps, restartHelper, readRules, updateLimit, createApp, editApp, deleteApp,
 			)
 			_ = receiver.Close()
 			if err != nil && report != nil {

@@ -13,6 +13,79 @@ import (
 	"github.com/ebe542/go-screen-time/internal/storage/sqlite"
 )
 
+func TestDeleteBrokerAppRulePersistsOnlyValidCurrentChanges(t *testing.T) {
+	const child = "S-1-5-21-100-200-300-1001"
+	baseline := []string{`%WINDIR%\explorer.exe`}
+	profiles := []managedapps.ChildProfile{
+		{SID: child, Apps: []managedapps.App{
+			{ID: "writer", ExecutablePaths: []string{`C:\School\writer.exe`}},
+			{ID: "game", ExecutablePaths: []string{`C:\Games\game.exe`}},
+		}},
+		{SID: "S-1-5-21-100-200-300-1002"},
+	}
+	path := filepath.Join(t.TempDir(), "rules.db")
+	db, err := sqlite.OpenRuleDatabase(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.ImportProfiles(profiles); err != nil {
+		t.Fatal(err)
+	}
+	registry, err := managedapps.NewRegistry(profiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := control.NewActiveChildRules(registry, nil).ChildRules(child)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	deleted, err := deleteBrokerAppRule(db, baseline, control.ChildAppRuleDelete{
+		ChildID: child, AppID: "game", ExpectedRevision: before.Revision,
+	})
+	if err != nil || deleted.Revision == "" || deleted.Revision == before.Revision ||
+		len(deleted.Apps) != 1 || deleted.Apps[0].ID != "writer" {
+		t.Fatalf("delete = %+v, error = %v, want only writer and a new revision", deleted, err)
+	}
+	profiles[0].Apps = profiles[0].Apps[:1]
+	saved, err := sqlite.ReadRuleProfiles(path)
+	if err != nil || !reflect.DeepEqual(saved, profiles) {
+		t.Fatalf("saved profiles = %+v, error = %v, want only game removed", saved, err)
+	}
+	registry, err = managedapps.NewRegistry(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := control.NewActiveChildRules(registry, nil).ChildRules(child)
+	if err != nil || !reflect.DeepEqual(current, deleted) {
+		t.Fatalf("rules read from disk = %+v, error = %v, want the returned rules", current, err)
+	}
+
+	for _, tt := range []struct {
+		name     string
+		appID    string
+		revision string
+		wantErr  error
+	}{
+		{name: "stale revision", appID: "writer", revision: before.Revision, wantErr: control.ErrChildRulesConflict},
+		{name: "unknown app ID", appID: "missing", revision: deleted.Revision},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := deleteBrokerAppRule(db, baseline, control.ChildAppRuleDelete{
+				ChildID: child, AppID: tt.appID, ExpectedRevision: tt.revision,
+			})
+			if err == nil || (tt.wantErr != nil && !errors.Is(err, tt.wantErr)) {
+				t.Fatalf("delete error = %v, want rejection (%v)", err, tt.wantErr)
+			}
+			got, err := db.Profiles()
+			if err != nil || !reflect.DeepEqual(got, saved) {
+				t.Fatalf("profiles after rejected deletion = %+v, error = %v, want the last accepted snapshot", got, err)
+			}
+		})
+	}
+}
+
 func TestEditBrokerAppRulePersistsOnlyValidCurrentChanges(t *testing.T) {
 	const child = "S-1-5-21-100-200-300-1001"
 	const writer = `C:\School\writer.exe`

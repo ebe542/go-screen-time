@@ -130,8 +130,9 @@ func main() {
 						updateLimit func(context.Context, control.AppLimitUpdate) (control.ChildRules, error),
 						createApp func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error),
 						editApp func(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error),
+						deleteApp func(context.Context, control.ChildAppRuleDelete) (control.ChildRules, error),
 					) error {
-						return serveLaunchBrokerImports(ctx, ready, *brokerJournal, build, closeApps, restartHelper, readRules, updateLimit, createApp, editApp)
+						return serveLaunchBrokerImports(ctx, ready, *brokerJournal, build, closeApps, restartHelper, readRules, updateLimit, createApp, editApp, deleteApp)
 					},
 					startWindowsHelperLossClose,
 					startWindowsHelperRestart,

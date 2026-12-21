@@ -77,9 +77,10 @@ func TestRunLaunchPolicyBrokerLoadsRuleDatabaseBeforeServing(t *testing.T) {
 				readRules func(context.Context) ([]managedapps.ChildProfile, error),
 				updateLimit func(context.Context, control.AppLimitUpdate) (control.ChildRules, error),
 				createApp func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error),
-				editApp func(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error)) error {
+				editApp func(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error),
+				deleteApp func(context.Context, control.ChildAppRuleDelete) (control.ChildRules, error)) error {
 				served = true
-				if readRules == nil || updateLimit == nil || createApp == nil || editApp == nil {
+				if readRules == nil || updateLimit == nil || createApp == nil || editApp == nil || deleteApp == nil {
 					t.Fatal("SQLite broker did not provide the rule handlers")
 				}
 				got, err := readRules(context.Background())
@@ -159,6 +160,20 @@ func TestRunLaunchPolicyBrokerLoadsRuleDatabaseBeforeServing(t *testing.T) {
 					!bytes.Contains(current, []byte(replacement)) || bytes.Contains(current, []byte(calculator)) {
 					t.Fatalf("policy with the current revision = %q, error = %v, want writer and the replacement path", current, err)
 				}
+				deleted, err := deleteApp(context.Background(), control.ChildAppRuleDelete{
+					ChildID: child, AppID: "calculator", ExpectedRevision: edited.Revision,
+				})
+				if err != nil || deleted.Revision == "" || deleted.Revision == edited.Revision {
+					t.Fatalf("delete = %+v, error = %v, want a new revision", deleted, err)
+				}
+				late, err := build(map[string][]string{child: {"writer", "calculator"}}, map[string]string{child: edited.Revision})
+				if err != nil || !bytes.Equal(late, revoked) {
+					t.Fatalf("late grants = %q, error = %v, want baseline only", late, err)
+				}
+				remaining, err := build(map[string][]string{child: {"writer", "calculator"}}, map[string]string{child: deleted.Revision})
+				if err != nil || !bytes.Equal(remaining, granted) {
+					t.Fatalf("grants after deletion = %q, error = %v, want only the writer grant", remaining, err)
+				}
 				signalReady()
 				return serveErr
 			}, nil, nil)
@@ -223,9 +238,10 @@ func TestRunLaunchPolicyBrokerLoadsConfigBeforeServing(t *testing.T) {
 				readRules func(context.Context) ([]managedapps.ChildProfile, error),
 				updateLimit func(context.Context, control.AppLimitUpdate) (control.ChildRules, error),
 				createApp func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error),
-				editApp func(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error)) error {
+				editApp func(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error),
+				deleteApp func(context.Context, control.ChildAppRuleDelete) (control.ChildRules, error)) error {
 				served = true
-				if readRules != nil || updateLimit != nil || createApp != nil || editApp != nil {
+				if readRules != nil || updateLimit != nil || createApp != nil || editApp != nil || deleteApp != nil {
 					t.Error("JSON broker unexpectedly provided a rule handler")
 				}
 				if ready {

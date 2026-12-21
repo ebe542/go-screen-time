@@ -615,7 +615,7 @@ In a Windows 11 VM, the broker removed the `winver.exe` launch exception after t
 
 Start the registered observation service with both `-enable-launch-broker` and `-use-broker-rules` to use the imported SQLite rules for time enforcement. At startup, the observation service verifies the broker over the protected named pipe, fetches the child profiles, and validates them before opening its listeners. A failed fetch or invalid profile set stops startup.
 
-The observation configuration still requires a `children` array, which can be empty in this mode. The service uses the broker profiles for child and app rules and continues to read parent access and bonus message settings from `profiles.json`. The usage database stores usage and bonus time. Existing app rules and app limit overrides in the usage database are skipped in this mode. Parents can read rules, view usage, grant bonus time, change an app's time limit, and create or edit app rules. Deleting app rules and resetting app limits are unavailable in this mode.
+The observation configuration still requires a `children` array, which can be empty in this mode. The service uses the broker profiles for child and app rules and continues to read parent access and bonus message settings from `profiles.json`. The usage database stores usage and bonus time. Existing app rules and app limit overrides in the usage database are skipped in this mode. Parents can read rules, view usage, grant bonus time, change an app's time limit, and create, edit, or delete app rules. Resetting app limits is unavailable in this mode.
 
 In a Windows 11 VM with AppLocker in AuditOnly mode, the observation service used a two-minute limit from the broker while its local configuration contained a one-minute limit for `winver.exe`. The service reported the app as blocked after two minutes of foreground use, and the broker removed the launch exception from the effective policy.
 
@@ -630,6 +630,10 @@ In the Windows 11 VM, a parent added an unrestricted rule for `charmap.exe`. Its
 Use `-edit-app-rule` with the existing app ID in the definition file and the current revision from `-rules`. The broker validates and saves the replacement rule. Usage remains associated with the app ID. The observation service sends each child's launch grants with the rule revision used to compute them. A missing or stale revision leaves only the Windows baseline for that child in the generated policy.
 
 In the Windows 11 VM, a parent replaced the executable path for the `charmap` app with `hostname.exe`. The effective AuditOnly policy removed the old path and added the new one while both service process IDs stayed the same. The replacement path and its revision were still present after both services restarted.
+
+Use `-delete-app-rule` with the app ID and the current revision from `-rules`. The broker removes the rule from `rules.db`, and the observation service reloads the updated profile. Recorded usage remains in `usage.db`.
+
+In the Windows 11 VM, deleting the `charmap` rule removed its executable from the effective AuditOnly launch exceptions while both services kept running. After both services restarted, the rule list still contained only `winver` and returned the same revision as immediately after deletion.
 
 ### Parent CLI setup and Windows smoke test
 

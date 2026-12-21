@@ -75,6 +75,7 @@ func TestRunLaunchPolicyBrokerConfiguresHelperHandlers(t *testing.T) {
 					_ func(context.Context, control.AppLimitUpdate) (control.ChildRules, error),
 					_ func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error),
 					_ func(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error),
+					_ func(context.Context, control.ChildAppRuleDelete) (control.ChildRules, error),
 				) error {
 					serves++
 					if (closeApps != nil) != tt.wantHandler {
