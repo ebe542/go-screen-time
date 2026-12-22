@@ -6,6 +6,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if (-not $PSBoundParameters.ContainsKey('SourceDirectory')) {
+    $SourceDirectory = $PSScriptRoot
+}
 
 function Assert-InstallSources {
     param([string]$Directory)
@@ -51,6 +54,7 @@ if ($ValidateOnly) {
 }
 
 $root = Join-Path $env:ProgramData 'GoScreenTime'
+$helperDir = Join-Path $env:ProgramFiles 'GoScreenTime'
 $serviceExe = Join-Path $root 'screentimed.exe'
 
 $brokerConfig = Join-Path $root 'broker.json'
@@ -87,8 +91,76 @@ $services = @(
     }
 )
 
+function Register-HelperTasks {
+    param([object[]]$Tasks)
+
+    $registered = [System.Collections.Generic.List[string]]::new()
+    try {
+        foreach ($task in $Tasks) {
+            $action = New-ScheduledTaskAction `
+                -Execute $task.executable -Argument ($task.arguments -join ' ')
+            $trigger = New-ScheduledTaskTrigger -AtLogOn -User $task.child_sid
+            $taskPrincipal = New-ScheduledTaskPrincipal `
+                -UserId $task.child_sid -LogonType $task.logon_type -RunLevel $task.run_level
+            $settings = New-ScheduledTaskSettingsSet `
+                -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) `
+                -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+
+            Register-ScheduledTask -TaskName $task.name -Action $action -Trigger $trigger `
+                -Principal $taskPrincipal -Settings $settings -ErrorAction Stop | Out-Null
+            $registered.Add($task.name)
+        }
+    } catch {
+        $registrationError = $_
+        for ($i = $registered.Count - 1; $i -ge 0; $i--) {
+            try {
+                Unregister-ScheduledTask -TaskName $registered[$i] -Confirm:$false -ErrorAction Stop
+            } catch {
+                Write-Warning "Could not remove helper task $($registered[$i]): $($_.Exception.Message)"
+            }
+        }
+        throw $registrationError
+    }
+}
+
+function Get-HelperTaskPlan {
+    param([string]$Directory, [string]$HelperDirectory)
+
+    $profilePath = Join-Path $Directory 'profiles.json'
+    if (-not (Test-Path -LiteralPath $profilePath -PathType Leaf)) {
+        return
+    }
+
+    $profileConfig = Get-Content -LiteralPath $profilePath -Raw -Encoding UTF8 |
+        ConvertFrom-Json -ErrorAction Stop
+    $seen = @{}
+    foreach ($child in $profileConfig.children) {
+        $sid = $child.sid
+        if ($sid -isnot [string] -or $sid -notmatch '^S-1-5-21-(?:[0-9]+-){3}[0-9]+$') {
+            throw "Invalid child SID in profiles.json: $sid"
+        }
+        if ($seen.ContainsKey($sid)) {
+            throw "Duplicate child SID in profiles.json: $sid"
+        }
+        $seen[$sid] = $true
+
+        [ordered]@{
+            name       = "GoScreenTime-SessionHelper-$sid"
+            child_sid  = $sid
+            trigger    = 'AtLogOn'
+            logon_type = 'Interactive'
+            run_level  = 'Limited'
+            executable = Join-Path $HelperDirectory 'sessionhelper.exe'
+            arguments  = @('-pipe', '\\.\pipe\go-screen-time-observations', '-headless')
+        }
+    }
+}
+
 if ($Plan) {
-    [ordered]@{ services = $services } | ConvertTo-Json -Depth 5
+    [ordered]@{
+        services     = $services
+        helper_tasks = @(Get-HelperTaskPlan -Directory $SourceDirectory -HelperDirectory $helperDir)
+    } | ConvertTo-Json -Depth 5
     return
 }
 
@@ -109,7 +181,7 @@ if (-not $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Adm
     throw 'Run the installation from an elevated PowerShell session.'
 }
 
-$helperDir = Join-Path $env:ProgramFiles 'GoScreenTime'
+$helperTasks = @(Get-HelperTaskPlan -Directory $SourceDirectory -HelperDirectory $helperDir)
 $dataDir = [System.IO.Path]::GetDirectoryName($database)
 
 foreach ($path in @($root, $helperDir)) {
@@ -120,6 +192,14 @@ foreach ($path in @($root, $helperDir)) {
 foreach ($service in $services) {
     if (Get-Service -Name $service.name -ErrorAction SilentlyContinue) {
         throw "Service already exists: $($service.name)"
+    }
+}
+if ($helperTasks.Count -gt 0) {
+    $existingTaskNames = @(Get-ScheduledTask -TaskPath '\' | Select-Object -ExpandProperty TaskName)
+    foreach ($task in $helperTasks) {
+        if ($task.name -in $existingTaskNames) {
+            throw "Scheduled task already exists: $($task.name)"
+        }
     }
 }
 
@@ -181,4 +261,5 @@ foreach ($service in $services) {
 foreach ($service in $services) {
     Start-Service -Name $service.name
 }
+Register-HelperTasks -Tasks $helperTasks
 Get-Service -Name $services.name

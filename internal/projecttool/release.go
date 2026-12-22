@@ -1,9 +1,7 @@
 package projecttool
 
 import (
-	"archive/tar"
 	"archive/zip"
-	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -21,7 +19,7 @@ const releaseUsage = `Usage: projectctl release COMMAND [OPTIONS]
 
 Commands:
   validate  Validate a release tag and changelog entry.
-  build     Build cross-platform release archives and checksums.
+  build     Build the Windows x64 release ZIP and checksum.
   check     Check a tag and built assets before publication.
   publish   Publish checked assets to a GitHub release.
 
@@ -47,21 +45,6 @@ var releaseRepositoryPattern = regexp.MustCompile(
 )
 
 var releaseTimestamp = time.Date(1980, time.January, 1, 0, 0, 0, 0, time.UTC)
-
-type releaseTarget struct {
-	operatingSystem string
-	architecture    string
-}
-
-var releaseTargets = []releaseTarget{
-	{"linux", "amd64"},
-	{"linux", "arm64"},
-	{"windows", "amd64"},
-	{"darwin", "amd64"},
-	{"darwin", "arm64"},
-}
-
-var releaseCommands = []string{"server", "admin", "client"}
 
 func (app application) runReleaseCommand(arguments []string) error {
 	if len(arguments) == 0 {
@@ -243,81 +226,44 @@ func (app application) buildRelease(arguments []string) error {
 		return fmt.Errorf("create archive staging directory: %w", err)
 	}
 
-	releaseVersion := strings.TrimPrefix(version, "v")
-	archiveNames := make([]string, 0, len(releaseTargets))
-	for _, target := range releaseTargets {
-		archiveBase := fmt.Sprintf(
-			"go-mediaarchive_%s_%s_%s",
-			releaseVersion,
-			target.operatingSystem,
-			target.architecture,
-		)
-		packageDirectory := filepath.Join(packageRoot, archiveBase)
-		if err := os.MkdirAll(packageDirectory, 0o755); err != nil {
-			return fmt.Errorf("create release package directory: %w", err)
-		}
+	archiveNames := expectedReleaseArchiveNames(version)
+	archiveName := archiveNames[0]
+	packageDirectory := filepath.Join(packageRoot, strings.TrimSuffix(archiveName, ".zip"))
+	if err := os.MkdirAll(packageDirectory, 0o755); err != nil {
+		return fmt.Errorf("create release package directory: %w", err)
+	}
 
-		for _, commandName := range releaseCommands {
-			binaryName := "go-mediaarchive-" + commandName
-			if target.operatingSystem == "windows" {
-				binaryName += ".exe"
-			}
-			fmt.Fprintf(
-				app.stdout,
-				"Building %s for %s/%s\n",
-				commandName,
-				target.operatingSystem,
-				target.architecture,
-			)
-			if err := app.runner.Run(Command{
-				Name: "go",
-				Args: []string{
-					"build", "-trimpath", "-o", filepath.Join(packageDirectory, binaryName),
-					"./cmd/" + commandName,
-				},
-				Dir: app.root,
-				Env: []string{
-					"CGO_ENABLED=0",
-					"GOOS=" + target.operatingSystem,
-					"GOARCH=" + target.architecture,
-				},
-			}); err != nil {
-				return fmt.Errorf(
-					"build %s for %s/%s: %w",
-					commandName,
-					target.operatingSystem,
-					target.architecture,
-					err,
-				)
-			}
-			if err := os.Chmod(filepath.Join(packageDirectory, binaryName), 0o755); err != nil {
-				return fmt.Errorf("set executable mode for %s: %w", binaryName, err)
-			}
-		}
-
-		for _, name := range []string{"CHANGELOG.md", "LICENSE", "README.md"} {
-			if err := copyFile(
-				filepath.Join(app.root, name),
-				filepath.Join(packageDirectory, name),
-				0o644,
-			); err != nil {
-				return fmt.Errorf("copy release document %s: %w", name, err)
-			}
-		}
-
-		archiveName := archiveBase + ".tar.gz"
-		archivePath := filepath.Join(archiveRoot, archiveName)
-		if target.operatingSystem == "windows" {
-			archiveName = archiveBase + ".zip"
-			archivePath = filepath.Join(archiveRoot, archiveName)
-			err = writeZIPArchive(archivePath, packageRoot, packageDirectory)
-		} else {
-			err = writeTarGZIPArchive(archivePath, packageRoot, packageDirectory)
-		}
+	fmt.Fprintln(app.stdout, "Building the Windows x64 installation package")
+	if err := app.runner.Run(Command{
+		Name: "powershell.exe",
+		Args: []string{
+			"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+			"-File", filepath.Join(app.root, "build-install.ps1"),
+			"-OutputDirectory", packageDirectory,
+		},
+		Dir: app.root,
+		Env: []string{"CGO_ENABLED=0", "GOOS=windows", "GOARCH=amd64"},
+	}); err != nil {
+		return fmt.Errorf("build Windows x64 install package: %w", err)
+	}
+	for _, name := range []string{"screentimed.exe", "sessionhelper.exe", "screentime-parent.exe"} {
+		info, err := os.Stat(filepath.Join(packageDirectory, name))
 		if err != nil {
-			return fmt.Errorf("create archive for %s/%s: %w", target.operatingSystem, target.architecture, err)
+			return fmt.Errorf("check release binary %s: %w", name, err)
 		}
-		archiveNames = append(archiveNames, archiveName)
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("release binary %s must be a regular file", name)
+		}
+	}
+
+	for _, name := range []string{"CHANGELOG.md", "LICENSE", "README.md", "install.ps1"} {
+		if err := copyFile(filepath.Join(app.root, name), filepath.Join(packageDirectory, name), 0o644); err != nil {
+			return fmt.Errorf("copy release file %s: %w", name, err)
+		}
+	}
+
+	if err := writeZIPArchive(filepath.Join(archiveRoot, archiveName), packageRoot, packageDirectory); err != nil {
+		return fmt.Errorf("create Windows x64 archive: %w", err)
 	}
 
 	if err := writeChecksums(archiveRoot, archiveNames); err != nil {
@@ -471,23 +417,7 @@ func resolveReleaseDirectory(root string, directory string) string {
 }
 
 func expectedReleaseArchiveNames(version string) []string {
-	releaseVersion := strings.TrimPrefix(version, "v")
-	names := make([]string, 0, len(releaseTargets))
-	for _, target := range releaseTargets {
-		extension := ".tar.gz"
-		if target.operatingSystem == "windows" {
-			extension = ".zip"
-		}
-		names = append(names, fmt.Sprintf(
-			"go-mediaarchive_%s_%s_%s%s",
-			releaseVersion,
-			target.operatingSystem,
-			target.architecture,
-			extension,
-		))
-	}
-
-	return names
+	return []string{fmt.Sprintf("go-screen-time_%s_windows_amd64.zip", strings.TrimPrefix(version, "v"))}
 }
 
 func expectedReleaseAssetNames(version string) []string {
@@ -525,7 +455,7 @@ func checkReleaseAssets(version string, directory string) error {
 	if err != nil {
 		return fmt.Errorf("read release checksums: %w", err)
 	}
-	checksums := make(map[string]string, len(releaseTargets))
+	checksums := make(map[string]string, len(expectedNames))
 	for lineNumber, line := range strings.Split(strings.TrimSpace(string(checksumData)), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) != 2 || len(fields[0]) != sha256.Size*2 {
@@ -651,60 +581,6 @@ func writeZIPArchive(path string, root string, packageName string) error {
 	}
 
 	return closeArchiveErr
-}
-
-func writeTarGZIPArchive(path string, root string, packageName string) error {
-	archive, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	gzipWriter := gzip.NewWriter(archive)
-	gzipWriter.Header.ModTime = releaseTimestamp
-	tarWriter := tar.NewWriter(gzipWriter)
-	walkErr := filepath.Walk(packageName, func(path string, info fs.FileInfo, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		header, err := tar.FileInfoHeader(info, "")
-		if err != nil {
-			return err
-		}
-		relative, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
-		}
-		header.Name = filepath.ToSlash(relative)
-		header.ModTime = releaseTimestamp
-		header.AccessTime = time.Time{}
-		header.ChangeTime = time.Time{}
-		if err := tarWriter.WriteHeader(header); err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			return nil
-		}
-		source, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-		_, copyErr := io.Copy(tarWriter, source)
-		closeErr := source.Close()
-		if copyErr != nil {
-			return copyErr
-		}
-
-		return closeErr
-	})
-	closeTarErr := tarWriter.Close()
-	closeGZIPErr := gzipWriter.Close()
-	closeArchiveErr := archive.Close()
-	for _, closeErr := range []error{walkErr, closeTarErr, closeGZIPErr, closeArchiveErr} {
-		if closeErr != nil {
-			return closeErr
-		}
-	}
-
-	return nil
 }
 
 func writeChecksums(directory string, names []string) error {

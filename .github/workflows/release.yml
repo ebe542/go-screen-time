@@ -61,7 +61,7 @@ jobs:
   build:
     name: Build release assets
     needs: verify
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     timeout-minutes: 15
     permissions:
       contents: read
@@ -79,7 +79,7 @@ jobs:
           cache: true
 
       - name: Build release tooling
-        run: go build -o "$RUNNER_TEMP/projectctl" ./cmd/projectctl
+        run: go build -o "$env:RUNNER_TEMP/projectctl.exe" ./cmd/projectctl
 
       - name: Check out release source
         uses: actions/checkout@v7
@@ -97,23 +97,23 @@ jobs:
       - name: Validate release tag
         working-directory: release-source
         run: >-
-          "$RUNNER_TEMP/projectctl" release validate
-          --version "$RELEASE_TAG"
+          & "$env:RUNNER_TEMP/projectctl.exe" release validate
+          --version "$env:RELEASE_TAG"
 
       - name: Build release archives
         working-directory: release-source
         run: >-
-          "$RUNNER_TEMP/projectctl" release build
-          --version "$RELEASE_TAG"
-          --output-directory "$GITHUB_WORKSPACE/dist"
+          & "$env:RUNNER_TEMP/projectctl.exe" release build
+          --version "$env:RELEASE_TAG"
+          --output-directory "$env:GITHUB_WORKSPACE/dist"
 
       - name: Check release publication
         working-directory: release-source
         run: >-
-          "$RUNNER_TEMP/projectctl" release check
-          --version "$RELEASE_TAG"
-          --repository "$RELEASE_REPOSITORY"
-          --asset-directory "$GITHUB_WORKSPACE/dist"
+          & "$env:RUNNER_TEMP/projectctl.exe" release check
+          --version "$env:RELEASE_TAG"
+          --repository "$env:RELEASE_REPOSITORY"
+          --asset-directory "$env:GITHUB_WORKSPACE/dist"
 
       - name: Upload verified release assets
         uses: actions/upload-artifact@v4

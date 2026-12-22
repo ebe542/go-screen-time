@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -71,12 +72,30 @@ func TestReleaseValidateRejectsInvalidState(t *testing.T) {
 func TestReleaseBuildCreatesArchivesAndChecksums(t *testing.T) {
 	root := createReleaseProject(t)
 	runner := newRecordingRunner()
+	builds := 0
 	runner.onRun = func(command Command) error {
-		if command.Name != "go" || len(command.Args) < 5 || command.Args[0] != "build" {
+		if command.Name != "powershell.exe" {
+			if command.Name == "go" {
+				t.Errorf("release used a separate Go build: %v", command.Args)
+			}
 			return nil
 		}
-		outputPath := command.Args[3]
-		return os.WriteFile(outputPath, []byte("test binary"), 0o755)
+		builds++
+		fileIndex := slices.Index(command.Args, "-File")
+		outputIndex := slices.Index(command.Args, "-OutputDirectory")
+		if fileIndex < 0 || fileIndex+1 >= len(command.Args) ||
+			outputIndex < 0 || outputIndex+1 >= len(command.Args) ||
+			filepath.Base(command.Args[fileIndex+1]) != "build-install.ps1" ||
+			!slices.Contains(command.Env, "GOOS=windows") || !slices.Contains(command.Env, "GOARCH=amd64") {
+			t.Errorf("unexpected Windows install build command: %+v", command)
+			return errors.New("invalid Windows install build")
+		}
+		for _, name := range []string{"screentimed.exe", "sessionhelper.exe", "screentime-parent.exe"} {
+			if err := os.WriteFile(filepath.Join(command.Args[outputIndex+1], name), []byte("test binary"), 0o755); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	app := application{stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}, runner: runner, root: root}
 
@@ -91,18 +110,19 @@ func TestReleaseBuildCreatesArchivesAndChecksums(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read release output: %v", err)
 	}
-	if len(entries) != 6 {
-		t.Fatalf("expected five archives and checksums, got %d", len(entries))
+	if len(entries) != 2 {
+		t.Fatalf("expected one archive and SHA256SUMS, got %v", entries)
 	}
 	checksumData, err := os.ReadFile(filepath.Join(dist, "SHA256SUMS"))
 	if err != nil {
 		t.Fatalf("read checksums: %v", err)
 	}
-	if lines := strings.Count(strings.TrimSpace(string(checksumData)), "\n") + 1; lines != 5 {
-		t.Fatalf("expected five checksums, got %d", lines)
+	checksumFields := strings.Fields(string(checksumData))
+	if len(checksumFields) != 2 || checksumFields[1] != "go-screen-time_1.2.3_windows_amd64.zip" {
+		t.Fatalf("expected a single checksum for the Windows x64 archive, got %q", checksumData)
 	}
 
-	archivePath := filepath.Join(dist, "go-mediaarchive_1.2.3_windows_amd64.zip")
+	archivePath := filepath.Join(dist, "go-screen-time_1.2.3_windows_amd64.zip")
 	archive, err := zip.OpenReader(archivePath)
 	if err != nil {
 		t.Fatalf("open Windows archive: %v", err)
@@ -113,19 +133,26 @@ func TestReleaseBuildCreatesArchivesAndChecksums(t *testing.T) {
 		archiveNames = append(archiveNames, file.Name)
 	}
 	for _, expected := range []string{
-		"go-mediaarchive_1.2.3_windows_amd64/go-mediaarchive-server.exe",
-		"go-mediaarchive_1.2.3_windows_amd64/go-mediaarchive-admin.exe",
-		"go-mediaarchive_1.2.3_windows_amd64/go-mediaarchive-client.exe",
-		"go-mediaarchive_1.2.3_windows_amd64/CHANGELOG.md",
-		"go-mediaarchive_1.2.3_windows_amd64/LICENSE",
-		"go-mediaarchive_1.2.3_windows_amd64/README.md",
+		"go-screen-time_1.2.3_windows_amd64/screentimed.exe",
+		"go-screen-time_1.2.3_windows_amd64/sessionhelper.exe",
+		"go-screen-time_1.2.3_windows_amd64/screentime-parent.exe",
+		"go-screen-time_1.2.3_windows_amd64/install.ps1",
+		"go-screen-time_1.2.3_windows_amd64/CHANGELOG.md",
+		"go-screen-time_1.2.3_windows_amd64/LICENSE",
+		"go-screen-time_1.2.3_windows_amd64/README.md",
 	} {
 		if !containsString(archiveNames, expected) {
 			t.Errorf("expected archive member %q in %v", expected, archiveNames)
 		}
 	}
-	if commands := recordedCommands(runner.commands); strings.Count(commands, "go build -trimpath") != 15 {
-		t.Fatalf("expected 15 cross-platform builds, got:\n%s", commands)
+	if builds != 1 {
+		t.Fatalf("expected one Windows install build, got %d:\n%s", builds, recordedCommands(runner.commands))
+	}
+	for _, name := range archiveNames {
+		switch filepath.Base(name) {
+		case "profiles.json", "broker.json":
+			t.Errorf("archive contains machine-specific configuration %q", name)
+		}
 	}
 }
 
@@ -133,7 +160,7 @@ func TestReleaseBuildDoesNotPublishAfterBuildFailure(t *testing.T) {
 	root := createReleaseProject(t)
 	runner := newRecordingRunner()
 	runner.onRun = func(command Command) error {
-		if command.Name == "go" && len(command.Args) > 0 && command.Args[0] == "build" {
+		if command.Name == "powershell.exe" {
 			return errors.New("build failed")
 		}
 
@@ -152,7 +179,7 @@ func TestReleaseBuildDoesNotPublishAfterBuildFailure(t *testing.T) {
 	if len(entries) != 0 {
 		t.Fatalf("expected no published files, got %v", entries)
 	}
-	if !strings.Contains(stderr.String(), "build server for linux/amd64") {
+	if !strings.Contains(stderr.String(), "build failed") {
 		t.Fatalf("expected contextual build error, got %q", stderr.String())
 	}
 }
@@ -169,7 +196,7 @@ func TestReleaseCheckValidatesTagAssetsAndGitHubCLI(t *testing.T) {
 	if exitCode := app.run([]string{
 		"release", "check",
 		"--version", "v1.2.3",
-		"--repository", "ebe542/go-mediaarchive",
+		"--repository", "ebe542/go-screen-time",
 	}); exitCode != 0 {
 		t.Fatalf("expected exit code 0, got %d", exitCode)
 	}
@@ -191,7 +218,7 @@ func TestReleasePublishUsesExplicitRepositoryWithoutGit(t *testing.T) {
 	if exitCode := app.run([]string{
 		"release", "publish",
 		"--version", "v1.2.3",
-		"--repository", "ebe542/go-mediaarchive",
+		"--repository", "ebe542/go-screen-time",
 	}); exitCode != 0 {
 		t.Fatalf("expected exit code 0, got %d", exitCode)
 	}
@@ -201,7 +228,7 @@ func TestReleasePublishUsesExplicitRepositoryWithoutGit(t *testing.T) {
 	}
 	for _, expected := range []string{
 		"gh release create v1.2.3",
-		"--repo ebe542/go-mediaarchive",
+		"--repo ebe542/go-screen-time",
 		"--verify-tag",
 		filepath.Join(root, "dist", "SHA256SUMS"),
 	} {
@@ -226,13 +253,13 @@ func TestReleaseCheckRejectsUnsafePublicationState(t *testing.T) {
 		},
 		{
 			name:       "missing asset",
-			repository: "ebe542/go-mediaarchive",
+			repository: "ebe542/go-screen-time",
 			prepare: func(t *testing.T, root string) {
 				writeReleaseAssets(t, root, "v1.2.3")
 				if err := os.Remove(filepath.Join(
 					root,
 					"dist",
-					"go-mediaarchive_1.2.3_linux_amd64.tar.gz",
+					"go-screen-time_1.2.3_windows_amd64.zip",
 				)); err != nil {
 					t.Fatalf("remove test asset: %v", err)
 				}
@@ -241,10 +268,10 @@ func TestReleaseCheckRejectsUnsafePublicationState(t *testing.T) {
 		},
 		{
 			name:       "invalid checksum",
-			repository: "ebe542/go-mediaarchive",
+			repository: "ebe542/go-screen-time",
 			prepare: func(t *testing.T, root string) {
 				writeReleaseAssets(t, root, "v1.2.3")
-				path := filepath.Join(root, "dist", "go-mediaarchive_1.2.3_linux_amd64.tar.gz")
+				path := filepath.Join(root, "dist", "go-screen-time_1.2.3_windows_amd64.zip")
 				writeTestFile(t, path, "changed", 0o644)
 			},
 			expected: "does not match",
@@ -290,7 +317,7 @@ func TestReleasePublishReportsGitHubFailure(t *testing.T) {
 	if exitCode := app.run([]string{
 		"release", "publish",
 		"--version", "v1.2.3",
-		"--repository", "ebe542/go-mediaarchive",
+		"--repository", "ebe542/go-screen-time",
 	}); exitCode == 0 {
 		t.Fatal("expected publication failure")
 	}
@@ -312,7 +339,7 @@ func TestReleaseCheckRequiresGitHubCLI(t *testing.T) {
 	if exitCode := app.run([]string{
 		"release", "check",
 		"--version", "v1.2.3",
-		"--repository", "ebe542/go-mediaarchive",
+		"--repository", "ebe542/go-screen-time",
 	}); exitCode == 0 {
 		t.Fatal("expected missing GitHub CLI failure")
 	}
@@ -328,20 +355,17 @@ func writeReleaseAssets(t *testing.T, root string, version string) {
 	if err := os.MkdirAll(directory, 0o755); err != nil {
 		t.Fatalf("create release asset directory: %v", err)
 	}
-	var checksums strings.Builder
-	for index, name := range expectedReleaseArchiveNames(version) {
-		path := filepath.Join(directory, name)
-		writeTestFile(t, path, fmt.Sprintf("archive %d", index), 0o644)
-		checksum, err := fileSHA256(path)
-		if err != nil {
-			t.Fatalf("hash test release asset: %v", err)
-		}
-		fmt.Fprintf(&checksums, "%s  %s\n", checksum, name)
+	name := "go-screen-time_" + strings.TrimPrefix(version, "v") + "_windows_amd64.zip"
+	path := filepath.Join(directory, name)
+	writeTestFile(t, path, "test archive", 0o644)
+	checksum, err := fileSHA256(path)
+	if err != nil {
+		t.Fatalf("hash test release asset: %v", err)
 	}
 	writeTestFile(
 		t,
 		filepath.Join(directory, "SHA256SUMS"),
-		checksums.String(),
+		fmt.Sprintf("%s  %s\n", checksum, name),
 		0o644,
 	)
 }
@@ -353,6 +377,10 @@ func createReleaseProject(test *testing.T) string {
 	writeTestFile(test, filepath.Join(root, "CHANGELOG.md"), "## [1.2.3] - 2026-09-12\n", 0o644)
 	writeTestFile(test, filepath.Join(root, "LICENSE"), "MIT License\n", 0o644)
 	writeTestFile(test, filepath.Join(root, "README.md"), "# Test project\n", 0o644)
+	writeTestFile(test, filepath.Join(root, "install.ps1"), "# Test installer\n", 0o644)
+	writeTestFile(test, filepath.Join(root, "build-install.ps1"), "# Test build script\n", 0o644)
+	writeTestFile(test, filepath.Join(root, "profiles.json"), "{}", 0o644)
+	writeTestFile(test, filepath.Join(root, "broker.json"), "{}", 0o644)
 
 	return root
 }

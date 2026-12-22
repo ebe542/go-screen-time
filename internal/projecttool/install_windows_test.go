@@ -2,6 +2,7 @@ package projecttool
 
 import (
 	"context"
+	"debug/pe"
 	"encoding/json"
 	"errors"
 	"os"
@@ -12,6 +13,51 @@ import (
 	"testing"
 	"time"
 )
+
+func TestWindowsInstallBuildUsesGUIOnlyForSessionHelper(t *testing.T) {
+	script, err := filepath.Abs(filepath.Join("..", "..", "build-install.ps1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	outputDir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "powershell.exe",
+		"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script,
+		"-OutputDirectory", outputDir)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build Windows install binaries: %v\n%s", err, output)
+	}
+
+	for _, tt := range []struct {
+		name      string
+		subsystem uint16
+	}{
+		{name: "sessionhelper.exe", subsystem: pe.IMAGE_SUBSYSTEM_WINDOWS_GUI},
+		{name: "screentimed.exe", subsystem: pe.IMAGE_SUBSYSTEM_WINDOWS_CUI},
+		{name: "screentime-parent.exe", subsystem: pe.IMAGE_SUBSYSTEM_WINDOWS_CUI},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			binary, err := pe.Open(filepath.Join(outputDir, tt.name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer binary.Close()
+			var subsystem uint16
+			switch header := binary.OptionalHeader.(type) {
+			case *pe.OptionalHeader32:
+				subsystem = header.Subsystem
+			case *pe.OptionalHeader64:
+				subsystem = header.Subsystem
+			default:
+				t.Fatalf("unexpected PE optional header %T", header)
+			}
+			if subsystem != tt.subsystem {
+				t.Fatalf("PE subsystem = %d, want %d", subsystem, tt.subsystem)
+			}
+		})
+	}
+}
 
 func TestWindowsInstallerValidatesSourcesBeforeWriting(t *testing.T) {
 	script, err := filepath.Abs(filepath.Join("..", "..", "install.ps1"))
@@ -83,6 +129,174 @@ func TestWindowsInstallerValidatesSourcesBeforeWriting(t *testing.T) {
 				t.Error("installer source validation timed out")
 			}
 		})
+	}
+}
+
+func TestWindowsInstallerRegistersAndRollsBackHelperTasks(t *testing.T) {
+	script, err := filepath.Abs(filepath.Join("..", "..", "install.ps1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	harness := filepath.Join(t.TempDir(), "test-helper-task-registration.ps1")
+	const body = `param([string]$Installer)
+$ErrorActionPreference = 'Stop'
+$tokens = $null
+$parseErrors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Installer, [ref]$tokens, [ref]$parseErrors)
+if ($parseErrors.Count -ne 0) { throw ($parseErrors -join '; ') }
+$registration = $ast.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq 'Register-HelperTasks'
+}, $true)
+if ($null -eq $registration) { throw 'Register-HelperTasks is missing.' }
+. ([scriptblock]::Create($registration.Extent.Text))
+
+function New-ScheduledTaskAction {
+    param($Execute, $Argument)
+    @{ Execute = $Execute; Argument = $Argument }
+}
+function New-ScheduledTaskTrigger {
+    param([switch]$AtLogOn, $User)
+    @{ AtLogOn = [bool]$AtLogOn; User = $User }
+}
+function New-ScheduledTaskPrincipal {
+    param($UserId, $LogonType, $RunLevel)
+    @{ UserId = $UserId; LogonType = $LogonType; RunLevel = $RunLevel }
+}
+function New-ScheduledTaskSettingsSet {
+    param($MultipleInstances, $ExecutionTimeLimit, [switch]$AllowStartIfOnBatteries, [switch]$DontStopIfGoingOnBatteries)
+    if ($MultipleInstances -ne 'IgnoreNew' -or
+        $ExecutionTimeLimit -isnot [TimeSpan] -or $ExecutionTimeLimit -ne [TimeSpan]::Zero -or
+        -not $AllowStartIfOnBatteries -or -not $DontStopIfGoingOnBatteries) {
+        throw 'Unexpected helper task settings.'
+    }
+    @{}
+}
+function Register-ScheduledTask {
+    [CmdletBinding()]
+    param($TaskName, $Action, $Trigger, $Principal, $Settings, [switch]$Force)
+    $expected = $script:tasks[$script:registered.Count]
+    if ($Force -or $TaskName -ne $expected.name -or
+        $Action.Execute -ne $expected.executable -or
+        $Action.Argument -ne '-pipe \\.\pipe\go-screen-time-observations -headless' -or
+        -not $Trigger.AtLogOn -or $Trigger.User -ne $expected.child_sid -or
+        $Principal.UserId -ne $expected.child_sid -or
+        $Principal.LogonType -ne 'Interactive' -or $Principal.RunLevel -ne 'Limited' -or
+        $null -eq $Settings) {
+        throw "Unexpected registration parameters for $TaskName."
+    }
+    if ($script:failSecond -and $script:registered.Count -eq 1) {
+        throw 'Simulated second registration failure.'
+    }
+    $script:registered.Add($TaskName)
+}
+function Unregister-ScheduledTask {
+    [CmdletBinding()]
+    param($TaskName, [switch]$Confirm)
+    if ($Confirm) { throw 'Rollback must not prompt.' }
+    $script:removed.Add($TaskName)
+}
+
+$script:tasks = @(foreach ($sid in @('S-1-5-21-100-200-300-1001', 'S-1-5-21-100-200-300-1002')) {
+    [ordered]@{
+        name = "GoScreenTime-SessionHelper-$sid"
+        child_sid = $sid
+        trigger = 'AtLogOn'
+        logon_type = 'Interactive'
+        run_level = 'Limited'
+        executable = 'C:\Program Files\GoScreenTime\sessionhelper.exe'
+        arguments = @('-pipe', '\\.\pipe\go-screen-time-observations', '-headless')
+    }
+})
+$script:registered = [System.Collections.Generic.List[string]]::new()
+$script:removed = [System.Collections.Generic.List[string]]::new()
+$script:failSecond = $false
+Register-HelperTasks -Tasks $script:tasks
+if ($script:registered.Count -ne 2 -or $script:removed.Count -ne 0) {
+    throw 'Successful registration did not leave both tasks in place.'
+}
+
+$script:registered.Clear()
+$script:failSecond = $true
+$failure = $null
+try {
+    Register-HelperTasks -Tasks $script:tasks
+} catch {
+    $failure = $_
+}
+if ($null -eq $failure -or $failure.Exception.Message -notmatch 'Simulated second registration failure') {
+    throw "Expected the original registration error, got: $failure"
+}
+if ($script:registered.Count -ne 1 -or $script:removed.Count -ne 1 -or
+    $script:removed[0] -ne $script:tasks[0].name) {
+    throw 'Rollback must remove only the first, successfully registered task.'
+}
+`
+	if err := os.WriteFile(harness, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "powershell.exe",
+		"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", harness, script)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("exercise helper task registration: %v\n%s", err, output)
+	}
+}
+
+func TestWindowsInstallerPlansOneHelperTaskPerChild(t *testing.T) {
+	script, err := filepath.Abs(filepath.Join("..", "..", "install.ps1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := t.TempDir()
+	const first = "S-1-5-21-100-200-300-1001"
+	const second = "S-1-5-21-100-200-300-1002"
+	profiles := `{"children":[{"sid":"` + first + `","apps":[]},{"sid":"` + second + `","apps":[]}],
+		"parents":{"allowed_sids":["S-1-5-21-100-200-300-1003"]}}`
+	if err := os.WriteFile(filepath.Join(source, "profiles.json"), []byte(profiles), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "powershell.exe",
+		"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script,
+		"-Plan", "-SourceDirectory", source)
+	data, err := cmd.Output()
+	if err != nil {
+		if exit, ok := err.(*exec.ExitError); ok {
+			t.Fatalf("read install plan: %v\n%s", err, exit.Stderr)
+		}
+		t.Fatal(err)
+	}
+
+	var plan struct {
+		HelperTasks []struct {
+			Name       string   `json:"name"`
+			ChildSID   string   `json:"child_sid"`
+			Trigger    string   `json:"trigger"`
+			LogonType  string   `json:"logon_type"`
+			RunLevel   string   `json:"run_level"`
+			Executable string   `json:"executable"`
+			Arguments  []string `json:"arguments"`
+		} `json:"helper_tasks"`
+	}
+	if err := json.Unmarshal(data, &plan); err != nil {
+		t.Fatalf("decode install plan: %v\n%s", err, data)
+	}
+	if len(plan.HelperTasks) != 2 {
+		t.Fatalf("helper tasks = %+v, want one task per child", plan.HelperTasks)
+	}
+	helper := filepath.Join(os.Getenv("ProgramFiles"), "GoScreenTime", "sessionhelper.exe")
+	args := []string{"-pipe", `\\.\pipe\go-screen-time-observations`, "-headless"}
+	for i, sid := range []string{first, second} {
+		task := plan.HelperTasks[i]
+		if task.Name != "GoScreenTime-SessionHelper-"+sid || task.ChildSID != sid ||
+			task.Trigger != "AtLogOn" || task.LogonType != "Interactive" || task.RunLevel != "Limited" ||
+			!strings.EqualFold(task.Executable, helper) || !slices.Equal(task.Arguments, args) {
+			t.Errorf("helper task = %+v, want a limited interactive logon task for %s", task, sid)
+		}
 	}
 }
 
