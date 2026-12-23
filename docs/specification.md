@@ -295,7 +295,7 @@ The first release also requires offline bonus redemption and executable allowlis
 
 Configure the Windows Service Control Manager to start `GoScreenTime` automatically at boot and restart it after an unexpected failure. Register `sessionhelper` to start at sign-in for each configured child account. The helper should reconnect if it starts before the service is ready or if the service restarts. Windows should run the helper in the child's interactive session.
 
-Create the Start menu shortcut with AppUserModelID `GoScreenTime.SessionHelper` for each child account. The installation or sign-in setup should verify the shortcut and repair it if it is missing or points to an outdated helper. Repeating the setup should keep a single shortcut. Verify the setup by rebooting, signing in as a child, and checking that a previously exhausted limit still applies without manually starting either program. Remove the test shortcut and verify that the setup restores it and that a warning toast appears.
+The installed helper checks `Go Screen Time.lnk` in the child's personal Start menu when it starts in pipe mode. It creates a missing shortcut and corrects an outdated target, arguments, or AppUserModelID. A valid shortcut needs no update. A temporary diagnostic executable leaves the shortcut alone. The Windows 11 VM test confirmed that child sign-in created the missing shortcut and that the 60-second and 30-second warnings appeared. Both warnings also appeared after the shortcut was removed and the next sign-in recreated it.
 
 The installer registers one scheduled task per child SID in `profiles.json`. The task runs the installed helper with `-pipe` and `-headless` at that child's sign-in, in the child's interactive session with limited privileges. After a fresh installation and reboot in the Windows 11 VM, signing in as the administrator started no helper. Signing in as the child started exactly one helper and made `winver.exe` eligible for launch in the effective AuditOnly policy.
 
@@ -358,7 +358,7 @@ To inspect the persisted decision in the same local day, stop the registered ser
 
 ### Windows warning and close smoke test
 
-Use the registered `GoScreenTime` service and run the current helper under the test account. Set up the [toast shortcut](#register-the-toast-shortcut) before testing visible notifications. The helper delivers warnings through Windows Runtime in the interactive session.
+Use the registered `GoScreenTime` service and sign in to the test account so the installed helper can check its Start menu shortcut. For a manually launched diagnostic build, see [Register the toast shortcut](#register-the-toast-shortcut). The helper delivers warnings through Windows Runtime in the interactive session.
 
 1. Configure a disposable desktop application with a one-minute app limit and all-day windows. Use a fresh app ID or a fresh test database, leave time in the shared daily budget, and omit the optional break rule. Restart the service after editing the profile.
 2. Connect the helper to the registered service and keep the test app in the foreground. Expect a Windows toast with the executable name and remaining time. If the banner is absent, check the notification center with `Win+N` and look for `advance warning notification` in the helper output.
@@ -369,7 +369,7 @@ The Windows 11 VM test with `Exe: Enabled` and PowerShell blocked displayed two 
 
 #### Register the toast shortcut
 
-Run the following in a normal **Windows PowerShell 5.1** (`powershell.exe`) under the child or test account. The script creates or updates the Start menu shortcut for the installed helper and assigns its AppUserModelID. [Microsoft's shortcut setup instructions](https://learn.microsoft.com/en-us/windows/win32/shell/enable-desktop-toast-with-appusermodelid)
+For manual registration during diagnostics, run the following in a normal **Windows PowerShell 5.1** (`powershell.exe`) under the child or test account. The script creates or updates the Start menu shortcut for the installed helper and assigns its AppUserModelID. [Microsoft's shortcut setup instructions](https://learn.microsoft.com/en-us/windows/win32/shell/enable-desktop-toast-with-appusermodelid)
 
 ```powershell
 $appId = 'GoScreenTime.SessionHelper'

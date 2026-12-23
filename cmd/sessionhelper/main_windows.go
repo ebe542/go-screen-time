@@ -80,6 +80,9 @@ func run() error {
 		if err := observationpipe.ValidateLocalPipeName(*pipeName); err != nil {
 			return err
 		}
+		if err := setupInstalledToastShortcut(*pipeName); err != nil {
+			log.Printf("set up toast shortcut: %v", err)
+		}
 	}
 
 	output := json.NewEncoder(os.Stdout)
