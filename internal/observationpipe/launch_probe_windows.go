@@ -1,6 +1,7 @@
 package observationpipe
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -106,7 +107,7 @@ func (r *Receiver) serveLaunchPolicyOperation(
 	restartHelper func(context.Context, HelperRestartRequest) error,
 ) error {
 	return r.serveLaunchPolicyOperationWithRules(
-		ctx, readAuthenticated, withLaunchGrantRevisions(apply), reportApplyError, closeApps, restartHelper, nil, nil, nil, nil, nil,
+		ctx, readAuthenticated, withLaunchGrantRevisions(apply), reportApplyError, closeApps, restartHelper, nil, nil, nil, nil, nil, nil,
 	)
 }
 
@@ -131,6 +132,7 @@ func (r *Receiver) serveLaunchPolicyOperationWithRules(
 	createApp func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error),
 	editApp func(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error),
 	deleteApp func(context.Context, control.ChildAppRuleDelete) (control.ChildRules, error),
+	readObservationSettings func(context.Context) (json.RawMessage, error),
 ) error {
 	readCtx, cancelRead := context.WithTimeout(ctx, 5*time.Second)
 	payload, err := readAuthenticated(readCtx)
@@ -167,6 +169,31 @@ func (r *Receiver) serveLaunchPolicyOperationWithRules(
 		}
 
 		return errors.Join(err, writeFrame(replyCtx, r.conn, reply))
+	}
+
+	if request.Operation == "read_observation_settings" {
+		reply := struct {
+			OK       bool            `json:"ok"`
+			Settings json.RawMessage `json:"settings,omitempty"`
+		}{}
+
+		var readErr error
+		if readObservationSettings == nil {
+			readErr = errors.New("broker observation settings are unavailable")
+		} else {
+			settingsCtx, cancelSettings := context.WithTimeout(ctx, 5*time.Second)
+			settings, err := readObservationSettings(settingsCtx)
+			cancelSettings()
+			readErr = err
+			if err == nil {
+				reply.OK = true
+				reply.Settings = settings
+			}
+		}
+
+		replyCtx, cancelReply := context.WithTimeout(ctx, 5*time.Second)
+		defer cancelReply()
+		return errors.Join(readErr, writeFrame(replyCtx, r.conn, reply))
 	}
 
 	switch request.Operation {
@@ -578,6 +605,46 @@ func (s *Sender) readLaunchPolicyRuleWriteReply(ctx context.Context, childID str
 	}
 }
 
+// ReadLaunchPolicyObservationSettings reads settings from the verified broker.
+func (s *Sender) ReadLaunchPolicyObservationSettings(ctx context.Context) (json.RawMessage, error) {
+	return s.readLaunchPolicyObservationSettings(ctx, func() error {
+		return verifyServiceServer(s.ServerPID, func() (uint32, bool, error) {
+			return queryNamedServiceStatus(LaunchPolicyServiceName)
+		})
+	})
+}
+
+func (s *Sender) readLaunchPolicyObservationSettings(
+	ctx context.Context,
+	verifyServer func() error,
+) (json.RawMessage, error) {
+	if err := verifyServer(); err != nil {
+		return nil, fmt.Errorf("verify launch policy broker: %w", err)
+	}
+	request := launchPolicyProbeRequest{Operation: "read_observation_settings"}
+	if err := writeFrame(ctx, s.conn, request); err != nil {
+		return nil, fmt.Errorf("write observation settings request: %w", err)
+	}
+	payload, err := readFrame(ctx, s.conn)
+	if err != nil {
+		return nil, fmt.Errorf("read observation settings reply: %w", err)
+	}
+	var reply struct {
+		OK       bool            `json:"ok"`
+		Settings json.RawMessage `json:"settings"`
+	}
+	if err := json.Unmarshal(payload, &reply); err != nil {
+		return nil, fmt.Errorf("decode observation settings reply: %w", err)
+	}
+	if !reply.OK {
+		return nil, errors.New("broker rejected the observation settings request")
+	}
+	if !bytes.HasPrefix(bytes.TrimSpace(reply.Settings), []byte("{")) {
+		return nil, errors.New("broker returned invalid observation settings")
+	}
+	return reply.Settings, nil
+}
+
 // ReadLaunchPolicyRules retrieves the imported profiles from the verified broker.
 func (s *Sender) ReadLaunchPolicyRules(ctx context.Context) ([]managedapps.ChildProfile, error) {
 	return s.readLaunchPolicyRules(ctx, func() error {
@@ -703,6 +770,7 @@ func ServeLaunchPolicyImports(
 	createApp func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error),
 	editApp func(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error),
 	deleteApp func(context.Context, control.ChildAppRuleDelete) (control.ChildRules, error),
+	readObservationSettings func(context.Context) (json.RawMessage, error),
 	report func(error),
 ) error {
 	if serviceSID == nil {
@@ -713,7 +781,7 @@ func ServeLaunchPolicyImports(
 		func(ctx context.Context, receiver *Receiver) ([]byte, error) {
 			return receiver.readLaunchPolicyFrame(ctx, serviceSID)
 		},
-		apply, closeApps, restartHelper, readRules, updateLimit, createApp, editApp, deleteApp, report,
+		apply, closeApps, restartHelper, readRules, updateLimit, createApp, editApp, deleteApp, readObservationSettings, report,
 	)
 }
 
@@ -727,7 +795,7 @@ func serveLaunchPolicyImportsWithReader(
 	report func(error),
 ) error {
 	return serveLaunchPolicyImportsWithRulesReader(
-		ctx, listener, readAuthenticated, withLaunchGrantRevisions(apply), closeApps, restartHelper, nil, nil, nil, nil, nil, report,
+		ctx, listener, readAuthenticated, withLaunchGrantRevisions(apply), closeApps, restartHelper, nil, nil, nil, nil, nil, nil, report,
 	)
 }
 
@@ -743,6 +811,7 @@ func serveLaunchPolicyImportsWithRulesReader(
 	createApp func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error),
 	editApp func(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error),
 	deleteApp func(context.Context, control.ChildAppRuleDelete) (control.ChildRules, error),
+	readObservationSettings func(context.Context) (json.RawMessage, error),
 	report func(error),
 ) error {
 	runCtx, cancel := context.WithCancel(ctx)
@@ -785,7 +854,7 @@ func serveLaunchPolicyImportsWithRulesReader(
 				func(ctx context.Context) ([]byte, error) {
 					return readAuthenticated(ctx, receiver)
 				},
-				applySerially, true, closeApps, restartHelper, readRules, updateLimit, createApp, editApp, deleteApp,
+				applySerially, true, closeApps, restartHelper, readRules, updateLimit, createApp, editApp, deleteApp, readObservationSettings,
 			)
 			_ = receiver.Close()
 			if err != nil && report != nil {

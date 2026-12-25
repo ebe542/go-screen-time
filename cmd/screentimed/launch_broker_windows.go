@@ -43,7 +43,7 @@ type launchBrokerApp struct {
 
 func runLaunchPolicyBroker(
 	ctx context.Context,
-	configPath string,
+	configPath, rulesPath string,
 	ready func(),
 	serve func(
 		context.Context,
@@ -56,11 +56,12 @@ func runLaunchPolicyBroker(
 		func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error),
 		func(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error),
 		func(context.Context, control.ChildAppRuleDelete) (control.ChildRules, error),
+		func(context.Context) (json.RawMessage, error),
 	) error,
 	startClose func(context.Context, string, string, string, []string) error,
 	startRestart func(context.Context, string, string, string, string) error,
 ) error {
-	config, err := loadLaunchBrokerConfig(configPath)
+	config, err := loadLaunchBrokerStartupConfig(configPath, rulesPath)
 	if err != nil {
 		return err
 	}
@@ -89,13 +90,9 @@ func runLaunchPolicyBroker(
 		}
 	}
 
-	exeMode := config.ExeEnforcementMode
-	switch exeMode {
-	case "":
-		exeMode = "AuditOnly"
-	case "AuditOnly", "Enabled":
-	default:
-		return fmt.Errorf("invalid exe_enforcement_mode %q", exeMode)
+	exeMode, err := launchExeEnforcementMode(config.ExeEnforcementMode)
+	if err != nil {
+		return err
 	}
 
 	registry, _, err := loadLaunchBrokerRegistry(config)
@@ -185,6 +182,7 @@ func runLaunchPolicyBroker(
 	var createApp func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error)
 	var editApp func(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error)
 	var deleteApp func(context.Context, control.ChildAppRuleDelete) (control.ChildRules, error)
+	var readObservationSettings func(context.Context) (json.RawMessage, error)
 
 	if config.RulesDB != "" {
 		db, err := sqlite.OpenRuleDatabase(config.RulesDB)
@@ -193,6 +191,18 @@ func runLaunchPolicyBroker(
 		}
 		defer db.Close()
 
+		if rulesPath != "" {
+			readObservationSettings = func(ctx context.Context) (json.RawMessage, error) {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				settings, err := db.ObservationSettings()
+				if err != nil {
+					return nil, err
+				}
+				return json.Marshal(settings)
+			}
+		}
 		readRules = func(ctx context.Context) ([]managedapps.ChildProfile, error) {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -225,7 +235,8 @@ func runLaunchPolicyBroker(
 		}
 	}
 
-	return serve(ctx, ready, build, closeApps, restartHelper, readRules, updateLimit, createApp, editApp, deleteApp)
+	return serve(ctx, ready, build, closeApps, restartHelper, readRules,
+		updateLimit, createApp, editApp, deleteApp, readObservationSettings)
 }
 
 func closeAppsAfterHelperLoss(
@@ -274,8 +285,31 @@ func loadLaunchBrokerConfig(configPath string) (launchBrokerConfig, error) {
 	if err := decoder.Decode(new(json.RawMessage)); err != io.EOF {
 		return launchBrokerConfig{}, errors.New("launch broker config must contain exactly one JSON document")
 	}
-
 	return config, nil
+}
+
+func loadLaunchBrokerStartupConfig(configPath, rulesPath string) (launchBrokerConfig, error) {
+	if rulesPath == "" {
+		return loadLaunchBrokerConfig(configPath)
+	}
+	if configPath != "" {
+		return launchBrokerConfig{}, errors.New("choose either broker JSON or the rule database")
+	}
+	if !filepath.IsAbs(rulesPath) {
+		return launchBrokerConfig{}, errors.New("launch broker rules database path must be absolute")
+	}
+
+	settings, err := sqlite.ReadBrokerSettings(rulesPath)
+	if err != nil {
+		return launchBrokerConfig{}, fmt.Errorf("load broker settings from rule database: %w", err)
+	}
+	return launchBrokerConfig{
+		ExeEnforcementMode:     settings.ExeEnforcementMode,
+		Baseline:               settings.Baseline,
+		CloseHelperPath:        settings.CloseHelperPath,
+		RestartObservationPipe: settings.RestartObservationPipe,
+		RulesDB:                rulesPath,
+	}, nil
 }
 
 func createBrokerAppRule(
@@ -415,6 +449,17 @@ func updateBrokerAppLimit(
 	return updated, nil
 }
 
+func launchExeEnforcementMode(mode string) (string, error) {
+	switch mode {
+	case "":
+		return "AuditOnly", nil
+	case "AuditOnly", "Enabled":
+		return mode, nil
+	default:
+		return "", fmt.Errorf("invalid exe_enforcement_mode %q", mode)
+	}
+}
+
 func loadLaunchBrokerRegistry(config launchBrokerConfig) (*managedapps.Registry, []managedapps.ChildProfile, error) {
 	if config.RulesDB == "" {
 		registry, err := buildLaunchBrokerRegistry(config)
@@ -432,7 +477,16 @@ func loadLaunchBrokerRegistry(config launchBrokerConfig) (*managedapps.Registry,
 		return nil, nil, errors.New("rule database is not initialized")
 	}
 
-	config.Children = make([]launchBrokerChild, 0, len(profiles))
+	config.Children = brokerChildrenFromProfiles(profiles)
+	registry, err := buildLaunchBrokerRegistry(config)
+	if err != nil {
+		return nil, nil, err
+	}
+	return registry, profiles, nil
+}
+
+func brokerChildrenFromProfiles(profiles []managedapps.ChildProfile) []launchBrokerChild {
+	children := make([]launchBrokerChild, 0, len(profiles))
 	for _, profile := range profiles {
 		child := launchBrokerChild{SID: profile.SID}
 		for _, app := range profile.Apps {
@@ -441,13 +495,9 @@ func loadLaunchBrokerRegistry(config launchBrokerConfig) (*managedapps.Registry,
 				ExecutablePaths: app.ExecutablePaths,
 			})
 		}
-		config.Children = append(config.Children, child)
+		children = append(children, child)
 	}
-	registry, err := buildLaunchBrokerRegistry(config)
-	if err != nil {
-		return nil, nil, err
-	}
-	return registry, profiles, nil
+	return children
 }
 
 func buildLaunchBrokerRegistry(config launchBrokerConfig) (*managedapps.Registry, error) {

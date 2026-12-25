@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/ebe542/go-screen-time/internal/control"
 	"github.com/ebe542/go-screen-time/internal/managedapps"
 	"github.com/ebe542/go-screen-time/internal/policy"
+	"github.com/ebe542/go-screen-time/internal/storage/sqlite"
 )
 
 type profileConfig struct {
@@ -59,6 +61,64 @@ func LoadServiceConfig(reader io.Reader) (*managedapps.Registry, *control.Parent
 		return nil, nil, err
 	}
 	return buildServiceConfig(config)
+}
+
+// LoadRuleInitializationConfig reads the child profiles and settings for a fresh rule database.
+func LoadRuleInitializationConfig(
+	reader io.Reader,
+	profilePath string,
+) (*managedapps.Registry, sqlite.ObservationSettings, error) {
+	config, err := decodeServiceConfig(reader)
+	if err != nil {
+		return nil, sqlite.ObservationSettings{}, err
+	}
+	registry, _, err := buildServiceConfig(config)
+	if err != nil {
+		return nil, sqlite.ObservationSettings{}, err
+	}
+
+	var settings sqlite.ObservationSettings
+	if config.Parents != nil {
+		settings.Parents = &sqlite.ParentSettings{
+			AllowedSIDs:      config.Parents.AllowedSIDs,
+			PasswordVerifier: config.Parents.PasswordVerifier,
+		}
+	}
+	if config.Bonus != nil {
+		absoluteProfile, err := filepath.Abs(profilePath)
+		if err != nil {
+			return nil, sqlite.ObservationSettings{}, fmt.Errorf("resolve initial profile path: %w", err)
+		}
+		base := filepath.Dir(absoluteProfile)
+		pcKey, err := resolveInitialBonusKeyPath(base, config.Bonus.PCPrivateKeyFile)
+		if err != nil {
+			return nil, sqlite.ObservationSettings{}, fmt.Errorf("bonus.pc_private_key_file: %w", err)
+		}
+		parents := make([]string, 0, len(config.Bonus.TrustedParentKeyFiles))
+		for i, path := range config.Bonus.TrustedParentKeyFiles {
+			absolute, err := resolveInitialBonusKeyPath(base, path)
+			if err != nil {
+				return nil, sqlite.ObservationSettings{}, fmt.Errorf("bonus.trusted_parent_key_files[%d]: %w", i, err)
+			}
+			parents = append(parents, absolute)
+		}
+		settings.Bonus = &sqlite.BonusSettings{
+			PCID:                  config.Bonus.PCID,
+			PCPrivateKeyFile:      pcKey,
+			TrustedParentKeyFiles: parents,
+		}
+	}
+	return registry, settings, nil
+}
+
+func resolveInitialBonusKeyPath(base, path string) (string, error) {
+	if strings.TrimSpace(path) == "" {
+		return "", errors.New("key file path is required")
+	}
+	if filepath.IsAbs(path) {
+		return filepath.Clean(path), nil
+	}
+	return filepath.Join(base, path), nil
 }
 
 func decodeServiceConfig(reader io.Reader) (profileConfig, error) {

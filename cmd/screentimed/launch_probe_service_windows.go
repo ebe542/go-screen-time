@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -74,6 +75,7 @@ func serveLaunchBrokerImports(
 	createApp func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error),
 	editApp func(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error),
 	deleteApp func(context.Context, control.ChildAppRuleDelete) (control.ChildRules, error),
+	readObservationSettings func(context.Context) (json.RawMessage, error),
 ) error {
 	startupCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	apply, err := observationservice.NewWindowsLaunchPolicyGrantHandler(startupCtx, journalPath, buildCandidate)
@@ -84,7 +86,7 @@ func serveLaunchBrokerImports(
 
 	return serveLaunchBrokerPipe(ready, func(listener *observationpipe.Listener, sid *windows.SID) error {
 		return observationpipe.ServeLaunchPolicyImports(ctx, listener, sid, apply, closeApps, restartHelper,
-			readRules, updateLimit, createApp, editApp, deleteApp, logLaunchBrokerError)
+			readRules, updateLimit, createApp, editApp, deleteApp, readObservationSettings, logLaunchBrokerError)
 	})
 }
 

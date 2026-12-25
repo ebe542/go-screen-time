@@ -70,6 +70,16 @@ func ReadRuleProfiles(path string) ([]managedapps.ChildProfile, error) {
 	return db.Profiles()
 }
 
+// ReadBrokerSettings loads the stored broker settings from an existing database.
+func ReadBrokerSettings(path string) (BrokerSettings, error) {
+	db, err := openRuleDatabase(path, true)
+	if err != nil {
+		return BrokerSettings{}, err
+	}
+	defer db.Close()
+	return db.BrokerSettings()
+}
+
 func migrateRuleDatabase(db *sql.DB) error {
 	tx, err := db.Begin()
 	if err != nil {
@@ -86,6 +96,62 @@ func migrateRuleDatabase(db *sql.DB) error {
 // Close closes the rule database.
 func (db *RuleDatabase) Close() error {
 	return db.db.Close()
+}
+
+// Initialize stores the initial profiles and both services' settings in one transaction.
+func (db *RuleDatabase) Initialize(
+	profiles []managedapps.ChildProfile,
+	settings BrokerSettings,
+	observation ObservationSettings,
+) error {
+	if len(profiles) == 0 {
+		return errors.New("rule initialization requires at least one child profile")
+	}
+	if _, err := managedapps.NewRegistry(profiles); err != nil {
+		return fmt.Errorf("validate initial profiles: %w", err)
+	}
+
+	profilesJSON, err := json.Marshal(profiles)
+	if err != nil {
+		return fmt.Errorf("encode initial profiles: %w", err)
+	}
+	settingsJSON, err := json.Marshal(settings)
+	if err != nil {
+		return fmt.Errorf("encode initial broker settings: %w", err)
+	}
+	observationJSON, err := json.Marshal(observation)
+	if err != nil {
+		return fmt.Errorf("encode initial observation settings: %w", err)
+	}
+
+	tx, err := db.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin rule initialization: %w", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(`
+		INSERT INTO rule_snapshot (id, profiles_json)
+		VALUES (1, ?)
+	`, string(profilesJSON)); err != nil {
+		return fmt.Errorf("insert initial rule snapshot: %w", err)
+	}
+	if _, err := tx.Exec(`
+		INSERT INTO broker_settings (id, settings_json)
+		VALUES (1, ?)
+	`, string(settingsJSON)); err != nil {
+		return fmt.Errorf("insert initial broker settings: %w", err)
+	}
+	if _, err := tx.Exec(`
+		INSERT INTO observation_settings (id, settings_json)
+		VALUES (1, ?)
+	`, string(observationJSON)); err != nil {
+		return fmt.Errorf("insert initial observation settings: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit rule initialization: %w", err)
+	}
+	return nil
 }
 
 // ImportProfiles stores the initial rule snapshot once.
@@ -175,4 +241,97 @@ func (db *RuleDatabase) ReplaceProfiles(expected, replacement []managedapps.Chil
 		return ErrRuleSnapshotConflict
 	}
 	return nil
+}
+
+// BrokerSettings holds the machine settings used by the launch policy broker.
+type BrokerSettings struct {
+	ExeEnforcementMode     string   `json:"exe_enforcement_mode"`
+	Baseline               []string `json:"baseline"`
+	CloseHelperPath        string   `json:"close_helper_path"`
+	RestartObservationPipe string   `json:"restart_observation_pipe"`
+}
+
+// ObservationSettings holds the optional parent access and offline bonus settings.
+type ObservationSettings struct {
+	Parents *ParentSettings `json:"parents,omitempty"`
+	Bonus   *BonusSettings  `json:"bonus,omitempty"`
+}
+
+// ParentSettings configures authentication for the parent interface.
+type ParentSettings struct {
+	AllowedSIDs      []string `json:"allowed_sids"`
+	PasswordVerifier string   `json:"password_verifier"`
+}
+
+// BonusSettings identifies the PC and the protected key files used for offline bonus messages.
+type BonusSettings struct {
+	PCID                  string   `json:"pc_id"`
+	PCPrivateKeyFile      string   `json:"pc_private_key_file"`
+	TrustedParentKeyFiles []string `json:"trusted_parent_key_files"`
+}
+
+// SaveObservationSettings stores the observation settings separately from the child profiles.
+func (db *RuleDatabase) SaveObservationSettings(settings ObservationSettings) error {
+	data, err := json.Marshal(settings)
+	if err != nil {
+		return fmt.Errorf("encode observation settings: %w", err)
+	}
+
+	_, err = db.db.Exec(`
+		INSERT INTO observation_settings (id, settings_json)
+		VALUES (1, ?)
+		ON CONFLICT (id) DO UPDATE SET settings_json = excluded.settings_json
+	`, string(data))
+	if err != nil {
+		return fmt.Errorf("save observation settings: %w", err)
+	}
+	return nil
+}
+
+// ObservationSettings loads the stored settings for the observation service.
+func (db *RuleDatabase) ObservationSettings() (ObservationSettings, error) {
+	var data string
+	err := db.db.QueryRow("SELECT settings_json FROM observation_settings WHERE id = 1").Scan(&data)
+	if err != nil {
+		return ObservationSettings{}, fmt.Errorf("read observation settings: %w", err)
+	}
+
+	var settings ObservationSettings
+	if err := json.Unmarshal([]byte(data), &settings); err != nil {
+		return ObservationSettings{}, fmt.Errorf("decode observation settings: %w", err)
+	}
+	return settings, nil
+}
+
+// SaveBrokerSettings stores the broker settings without changing child profiles.
+func (db *RuleDatabase) SaveBrokerSettings(settings BrokerSettings) error {
+	data, err := json.Marshal(settings)
+	if err != nil {
+		return fmt.Errorf("encode broker settings: %w", err)
+	}
+
+	_, err = db.db.Exec(`
+		INSERT INTO broker_settings (id, settings_json)
+		VALUES (1, ?)
+		ON CONFLICT (id) DO UPDATE SET settings_json = excluded.settings_json
+	`, string(data))
+	if err != nil {
+		return fmt.Errorf("save broker settings: %w", err)
+	}
+	return nil
+}
+
+// BrokerSettings loads the stored broker settings.
+func (db *RuleDatabase) BrokerSettings() (BrokerSettings, error) {
+	var data string
+	err := db.db.QueryRow("SELECT settings_json FROM broker_settings WHERE id = 1").Scan(&data)
+	if err != nil {
+		return BrokerSettings{}, fmt.Errorf("read broker settings: %w", err)
+	}
+
+	var settings BrokerSettings
+	if err := json.Unmarshal([]byte(data), &settings); err != nil {
+		return BrokerSettings{}, fmt.Errorf("decode broker settings: %w", err)
+	}
+	return settings, nil
 }

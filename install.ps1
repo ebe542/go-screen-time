@@ -57,9 +57,8 @@ $root = Join-Path $env:ProgramData 'GoScreenTime'
 $helperDir = Join-Path $env:ProgramFiles 'GoScreenTime'
 $serviceExe = Join-Path $root 'screentimed.exe'
 
-$brokerConfig = Join-Path $root 'broker.json'
+$rulesDatabase = Join-Path $root 'rules.db'
 $brokerJournal = Join-Path $root 'launch-policy-journal.json'
-$observerConfig = Join-Path $root 'profiles.json'
 $database = Join-Path (Join-Path $root 'data') 'usage.db'
 
 $services = @(
@@ -71,7 +70,7 @@ $services = @(
         executable         = $serviceExe
         restart_on_failure = $true
         arguments          = @(
-            '-launch-broker-config', $brokerConfig
+            '-launch-broker-rules-db', $rulesDatabase
             '-launch-broker-journal', $brokerJournal
         )
     }
@@ -84,9 +83,9 @@ $services = @(
         restart_on_failure = $true
         service_sid_type   = 'unrestricted'
         arguments          = @(
-            '-config', $observerConfig
             '-db', $database
             '-enable-launch-broker'
+            '-use-broker-rules'
         )
     }
 )
@@ -227,11 +226,16 @@ Invoke-SetupTool $icacls @($dataDir, '/grant:r', '*S-1-5-19:(OI)(CI)M')
 foreach ($file in @(
     @{ Name = 'screentimed.exe'; Destination = $serviceExe }
     @{ Name = 'sessionhelper.exe'; Destination = (Join-Path $helperDir 'sessionhelper.exe') }
-    @{ Name = 'profiles.json'; Destination = $observerConfig }
-    @{ Name = 'broker.json'; Destination = $brokerConfig }
 )) {
     Copy-Item -LiteralPath (Join-Path $SourceDirectory $file.Name) -Destination $file.Destination
 }
+
+Invoke-SetupTool $serviceExe @(
+    'initialize-rules'
+    '-profiles', (Join-Path $SourceDirectory 'profiles.json')
+    '-broker', (Join-Path $SourceDirectory 'broker.json')
+    '-rules-db', $rulesDatabase
+)
 
 foreach ($service in $services) {
     $parts = @($service.executable) + $service.arguments

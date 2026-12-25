@@ -11,6 +11,187 @@ import (
 	"github.com/ebe542/go-screen-time/internal/policy"
 )
 
+func TestRuleDatabaseInitializesProfilesAndServiceSettingsTogether(t *testing.T) {
+	profiles := []managedapps.ChildProfile{{SID: "S-1-5-21-100-200-300-1001"}}
+	settings := BrokerSettings{
+		ExeEnforcementMode: "AuditOnly",
+		Baseline:           []string{`%WINDIR%\explorer.exe`},
+	}
+	observation := ObservationSettings{Parents: &ParentSettings{
+		AllowedSIDs: []string{"S-1-5-21-100-200-300-1002"}, PasswordVerifier: "test-verifier",
+	}}
+
+	for _, tt := range []struct {
+		name        string
+		profiles    []managedapps.ChildProfile
+		rejectTable string
+	}{
+		{name: "invalid profiles", profiles: []managedapps.ChildProfile{profiles[0], profiles[0]}},
+		{name: "broker settings write fails", profiles: profiles, rejectTable: "broker_settings"},
+		{name: "observation settings write fails", profiles: profiles, rejectTable: "observation_settings"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			db, err := OpenRuleDatabase(filepath.Join(t.TempDir(), "rules.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if tt.rejectTable != "" {
+				if _, err := db.db.Exec(`
+					CREATE TRIGGER reject_service_settings
+					BEFORE INSERT ON ` + tt.rejectTable + `
+					BEGIN
+						SELECT RAISE(ABORT, 'simulated service settings write failure');
+					END
+				`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := db.Initialize(tt.profiles, settings, observation); err == nil {
+				t.Fatal("initialization succeeded despite invalid input or a rejected write")
+			}
+			if got, err := db.Profiles(); err != nil || len(got) != 0 {
+				t.Fatalf("profiles after failed initialization = %+v, error = %v, want no profiles", got, err)
+			}
+			if _, err := db.BrokerSettings(); err == nil {
+				t.Fatal("failed initialization left broker settings behind")
+			}
+			if _, err := db.ObservationSettings(); err == nil {
+				t.Fatal("failed initialization left observation settings behind")
+			}
+		})
+	}
+
+	db, err := OpenRuleDatabase(filepath.Join(t.TempDir(), "rules.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Initialize(profiles, settings, observation); err != nil {
+		t.Fatalf("initialize rules database: %v", err)
+	}
+	replacement := []managedapps.ChildProfile{{SID: "S-1-5-21-100-200-300-1002"}}
+	otherSettings := BrokerSettings{ExeEnforcementMode: "Enabled", Baseline: []string{`%WINDIR%\System32\dwm.exe`}}
+	if err := db.Initialize(replacement, otherSettings, ObservationSettings{}); err == nil {
+		t.Fatal("second initialization overwrote an installed rules database")
+	}
+	if got, err := db.Profiles(); err != nil || !reflect.DeepEqual(got, profiles) {
+		t.Fatalf("profiles after initialization = %+v, error = %v, want %+v", got, err, profiles)
+	}
+	if got, err := db.BrokerSettings(); err != nil || !reflect.DeepEqual(got, settings) {
+		t.Fatalf("broker settings after initialization = %+v, error = %v, want %+v", got, err, settings)
+	}
+	if got, err := db.ObservationSettings(); err != nil || !reflect.DeepEqual(got, observation) {
+		t.Fatalf("observation settings after initialization = %+v, error = %v, want %+v", got, err, observation)
+	}
+}
+
+func TestRuleDatabasePersistsObservationSettings(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		settings ObservationSettings
+	}{
+		{name: "parent access and offline bonus", settings: ObservationSettings{
+			Parents: &ParentSettings{
+				AllowedSIDs:      []string{"S-1-5-21-100-200-300-1002", "S-1-5-21-100-200-300-1003"},
+				PasswordVerifier: "test-password-verifier",
+			},
+			Bonus: &BonusSettings{
+				PCID:                  "test-pc",
+				PCPrivateKeyFile:      `C:\ProgramData\GoScreenTime\keys\pc.key`,
+				TrustedParentKeyFiles: []string{`C:\ProgramData\GoScreenTime\keys\parent.pub`},
+			},
+		}},
+		{name: "configured without optional features"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "rules.db")
+			db, err := OpenRuleDatabase(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			if _, err := db.ObservationSettings(); err == nil {
+				t.Fatal("reading missing observation settings succeeded")
+			}
+
+			profiles := []managedapps.ChildProfile{{SID: "S-1-5-21-100-200-300-1001"}}
+			broker := BrokerSettings{ExeEnforcementMode: "AuditOnly", Baseline: []string{`%WINDIR%\explorer.exe`}}
+			if err := db.Initialize(profiles, broker, ObservationSettings{}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.SaveObservationSettings(tt.settings); err != nil {
+				t.Fatalf("save observation settings: %v", err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			reopened, err := OpenRuleDatabase(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reopened.Close()
+			got, err := reopened.ObservationSettings()
+			if err != nil || !reflect.DeepEqual(got, tt.settings) {
+				t.Fatalf("observation settings after reopen = %+v, error = %v, want %+v", got, err, tt.settings)
+			}
+			if got, err := reopened.BrokerSettings(); err != nil || !reflect.DeepEqual(got, broker) {
+				t.Fatalf("broker settings after save = %+v, error = %v, want the unchanged settings", got, err)
+			}
+			if got, err := reopened.Profiles(); err != nil || !reflect.DeepEqual(got, profiles) {
+				t.Fatalf("profiles after save = %+v, error = %v, want the unchanged profiles", got, err)
+			}
+		})
+	}
+}
+
+func TestRuleDatabasePersistsBrokerSettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rules.db")
+	db, err := OpenRuleDatabase(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	if _, err := db.BrokerSettings(); err == nil {
+		t.Fatal("reading missing broker settings succeeded")
+	}
+	profiles := []managedapps.ChildProfile{{SID: "S-1-5-21-100-200-300-1001"}}
+	if err := db.ImportProfiles(profiles); err != nil {
+		t.Fatal(err)
+	}
+	settings := BrokerSettings{
+		ExeEnforcementMode: "AuditOnly",
+		Baseline: []string{
+			`%WINDIR%\explorer.exe`,
+			`C:\Program Files\GoScreenTime\sessionhelper.exe`,
+		},
+		CloseHelperPath:        `C:\Program Files\GoScreenTime\sessionhelper.exe`,
+		RestartObservationPipe: `\\.\pipe\go-screen-time-observations`,
+	}
+	if err := db.SaveBrokerSettings(settings); err != nil {
+		t.Fatalf("save broker settings: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := OpenRuleDatabase(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	got, err := reopened.BrokerSettings()
+	if err != nil || !reflect.DeepEqual(got, settings) {
+		t.Fatalf("broker settings after reopen = %+v, error = %v, want %+v", got, err, settings)
+	}
+	savedProfiles, err := reopened.Profiles()
+	if err != nil || !reflect.DeepEqual(savedProfiles, profiles) {
+		t.Fatalf("profiles after saving broker settings = %+v, error = %v, want %+v", savedProfiles, err, profiles)
+	}
+}
+
 func TestRuleDatabaseReplacesProfilesOnlyFromCurrentSnapshot(t *testing.T) {
 	const child = "S-1-5-21-100-200-300-1001"
 	profilesWithLimit := func(limit time.Duration) []managedapps.ChildProfile {

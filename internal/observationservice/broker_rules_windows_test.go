@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"path/filepath"
 	"testing"
@@ -20,7 +19,7 @@ import (
 	"github.com/ebe542/go-screen-time/internal/storage/sqlite"
 )
 
-func TestParentPipeWritesBrokerAppRules(t *testing.T) {
+func TestParentPipeWritesBrokerAppRulesWithoutProfilesJSON(t *testing.T) {
 	const child = "S-1-5-21-100-200-300-1001"
 	const password = "test parent password"
 	verifier, err := control.HashParentPassword(password)
@@ -28,8 +27,7 @@ func TestParentPipeWritesBrokerAppRules(t *testing.T) {
 		t.Fatal(err)
 	}
 	parentSID, _ := testWindowsIdentity(t)
-	config := fmt.Sprintf(`{"children":[],"parents":{"allowed_sids":[%q],"password_verifier":%q}}`, parentSID, verifier)
-	configPath, dbPath, pipeName, parentPipeName := parentRuntimePaths(t, config)
+	_, dbPath, pipeName, parentPipeName := parentRuntimePaths(t, "")
 	brokerRegistry, err := managedapps.NewRegistry([]managedapps.ChildProfile{{
 		SID: child,
 		Apps: []managedapps.App{{
@@ -49,10 +47,15 @@ func TestParentPipeWritesBrokerAppRules(t *testing.T) {
 	var runErr error
 	go func() {
 		defer close(done)
-		runErr = runWithParentPipe(ctx, configPath, dbPath, pipeName, parentPipeName, time.UTC,
+		runErr = runWithParentPipe(ctx, "", dbPath, pipeName, parentPipeName, time.UTC,
 			nil, func() { close(ready) }, &launchControlOptions{
 				brokerPipe: pipeName + "-broker",
 				interval:   time.Hour,
+				readBrokerSettings: func(context.Context) (sqlite.ObservationSettings, error) {
+					return sqlite.ObservationSettings{Parents: &sqlite.ParentSettings{
+						AllowedSIDs: []string{parentSID}, PasswordVerifier: verifier,
+					}}, nil
+				},
 				readBrokerRules: func(context.Context) ([]managedapps.ChildProfile, error) {
 					profile, _ := brokerRules.Registry().Profile(child)
 					return []managedapps.ChildProfile{profile}, nil
@@ -304,6 +307,46 @@ func TestBrokerAppLimitUpdaterReconcilesActiveRulesWithoutRetryingWrite(t *testi
 				got.Apps[0].Policy == nil || got.Apps[0].Policy.AppLimitMinutes == nil ||
 				*got.Apps[0].Policy.AppLimitMinutes != tt.wantLimit {
 				t.Fatalf("active rules = %+v, error = %v, want limit %d and revision %q", got, err, tt.wantLimit, want.Revision)
+			}
+		})
+	}
+}
+
+func TestBrokerObservationSettingsControlStartupWithoutProfilesJSON(t *testing.T) {
+	const child = "S-1-5-21-100-200-300-1001"
+	missing := errors.New("broker observation settings unavailable")
+	for _, tt := range []struct {
+		name     string
+		fetchErr error
+	}{
+		{name: "configured without optional features"},
+		{name: "settings fetch fails", fetchErr: missing},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, dbPath, pipeName, parentPipeName := parentRuntimePaths(t, "")
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			ready := false
+			err := runWithParentPipe(ctx, "", dbPath, pipeName, parentPipeName, time.UTC,
+				nil, func() {
+					ready = true
+					cancel()
+				}, &launchControlOptions{
+					brokerPipe: pipeName + "-broker",
+					interval:   time.Hour,
+					readBrokerRules: func(context.Context) ([]managedapps.ChildProfile, error) {
+						return []managedapps.ChildProfile{{SID: child}}, nil
+					},
+					readBrokerSettings: func(context.Context) (sqlite.ObservationSettings, error) {
+						return sqlite.ObservationSettings{}, tt.fetchErr
+					},
+				})
+			if tt.fetchErr != nil {
+				if ready || !errors.Is(err, tt.fetchErr) {
+					t.Fatalf("ready = %t, startup error = %v, want the settings error before readiness", ready, err)
+				}
+			} else if !ready || !errors.Is(err, context.Canceled) {
+				t.Fatalf("ready = %t, error = %v, want readiness followed by cancellation", ready, err)
 			}
 		})
 	}

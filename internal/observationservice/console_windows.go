@@ -3,10 +3,12 @@ package observationservice
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,6 +32,7 @@ type launchControlOptions struct {
 	closeOnHelperLoss   bool
 	restartOnHelperLoss bool
 	readBrokerRules     func(context.Context) ([]managedapps.ChildProfile, error)
+	readBrokerSettings  func(context.Context) (sqlite.ObservationSettings, error)
 	updateBrokerLimit   func(context.Context, control.AppLimitUpdate) (control.ChildRules, error)
 	createBrokerApp     func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error)
 	editBrokerApp       func(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error)
@@ -64,6 +67,29 @@ func RunWithLaunchBroker(
 		restartOnHelperLoss: restartOnHelperLoss,
 	}
 	if useBrokerRules {
+		if configPath == "" {
+			launch.readBrokerSettings = func(ctx context.Context) (sqlite.ObservationSettings, error) {
+				dialCtx, cancelDial := context.WithTimeout(ctx, 5*time.Second)
+				sender, err := observationpipe.Dial(dialCtx, brokerPipe)
+				cancelDial()
+				if err != nil {
+					return sqlite.ObservationSettings{}, fmt.Errorf("connect to launch policy broker: %w", err)
+				}
+				defer sender.Close()
+
+				requestCtx, cancelRequest := context.WithTimeout(ctx, 5*time.Second)
+				defer cancelRequest()
+				data, err := sender.ReadLaunchPolicyObservationSettings(requestCtx)
+				if err != nil {
+					return sqlite.ObservationSettings{}, err
+				}
+				var settings sqlite.ObservationSettings
+				if err := json.Unmarshal(data, &settings); err != nil {
+					return sqlite.ObservationSettings{}, fmt.Errorf("decode broker observation settings: %w", err)
+				}
+				return settings, nil
+			}
+		}
 		launch.readBrokerRules = func(ctx context.Context) ([]managedapps.ChildProfile, error) {
 			dialCtx, cancelDial := context.WithTimeout(ctx, 5*time.Second)
 			sender, err := observationpipe.Dial(dialCtx, brokerPipe)
@@ -236,22 +262,49 @@ func runWithParentPipe(
 	ready func(),
 	launch *launchControlOptions,
 ) error {
-	config, err := os.Open(configPath)
-	if err != nil {
-		return fmt.Errorf("open child profiles: %w", err)
-	}
-	settings, loadErr := decodeServiceConfig(config)
-	closeErr := config.Close()
-	if loadErr != nil {
-		return fmt.Errorf("load child profiles: %w", loadErr)
-	}
-	if closeErr != nil {
-		return fmt.Errorf("close child profiles: %w", closeErr)
-	}
-
 	var readBrokerRules func(context.Context) ([]managedapps.ChildProfile, error)
 	if launch != nil {
 		readBrokerRules = launch.readBrokerRules
+	}
+	var settings profileConfig
+	if configPath != "" {
+		config, err := os.Open(configPath)
+		if err != nil {
+			return fmt.Errorf("open child profiles: %w", err)
+		}
+		loaded, loadErr := decodeServiceConfig(config)
+		closeErr := config.Close()
+		if loadErr != nil {
+			return fmt.Errorf("load child profiles: %w", loadErr)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("close child profiles: %w", closeErr)
+		}
+		settings = loaded
+	} else {
+		if readBrokerRules == nil || launch.readBrokerSettings == nil {
+			return errors.New("startup without a profile file requires broker rules and observation settings")
+		}
+		stored, err := launch.readBrokerSettings(ctx)
+		if err != nil {
+			return fmt.Errorf("load broker observation settings: %w", err)
+		}
+		if stored.Parents != nil {
+			parents := parentAccessConfig(*stored.Parents)
+			settings.Parents = &parents
+		}
+		if stored.Bonus != nil {
+			if !filepath.IsAbs(stored.Bonus.PCPrivateKeyFile) {
+				return errors.New("broker bonus private key path must be absolute")
+			}
+			for i, path := range stored.Bonus.TrustedParentKeyFiles {
+				if !filepath.IsAbs(path) {
+					return fmt.Errorf("broker bonus trusted parent key path %d must be absolute", i)
+				}
+			}
+			bonus := bonusConfig(*stored.Bonus)
+			settings.Bonus = &bonus
+		}
 	}
 	if readBrokerRules != nil {
 		settings.Children = nil

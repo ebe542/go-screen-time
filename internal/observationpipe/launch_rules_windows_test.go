@@ -14,6 +14,146 @@ import (
 	"github.com/ebe542/go-screen-time/internal/managedapps"
 )
 
+func TestReadLaunchPolicyObservationSettingsVerifiesBrokerAndChecksReply(t *testing.T) {
+	verifyErr := errors.New("test broker identity mismatch")
+	for _, tt := range []struct {
+		name      string
+		reply     json.RawMessage
+		want      string
+		verifyErr error
+	}{
+		{name: "configured", reply: json.RawMessage(`{"ok":true,"settings":{"parents":{"allowed_sids":["test-parent"]}}}`),
+			want: `{"parents":{"allowed_sids":["test-parent"]}}`},
+		{name: "configured but empty", reply: json.RawMessage(`{"ok":true,"settings":{}}`), want: "{}"},
+		{name: "rejected", reply: json.RawMessage(`{"ok":false}`)},
+		{name: "missing settings", reply: json.RawMessage(`{"ok":true}`)},
+		{name: "invalid settings", reply: json.RawMessage(`{"ok":true,"settings":[]}`)},
+		{name: "unverified broker", verifyErr: verifyErr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			sender, receiver := connectTestPipe(t, ctx)
+			verified := false
+			verify := func() error {
+				verified = true
+				return tt.verifyErr
+			}
+			if tt.verifyErr != nil {
+				got, err := sender.readLaunchPolicyObservationSettings(ctx, verify)
+				if !verified || !errors.Is(err, tt.verifyErr) || len(got) != 0 {
+					t.Fatalf("verified = %t, response length = %d, error = %v, want the verification error", verified, len(got), err)
+				}
+				readCtx, stop := context.WithTimeout(ctx, 200*time.Millisecond)
+				defer stop()
+				if payload, err := readFrame(readCtx, receiver.conn); err == nil || payload != nil {
+					t.Fatal("unverified broker received an observation settings request")
+				}
+				return
+			}
+
+			done := make(chan error, 1)
+			go func() {
+				payload, err := readFrame(ctx, receiver.conn)
+				if err != nil {
+					done <- err
+					return
+				}
+				var request launchPolicyProbeRequest
+				if err := json.Unmarshal(payload, &request); err != nil || request.Operation != "read_observation_settings" {
+					done <- fmt.Errorf("unexpected observation settings operation %q: %v", request.Operation, err)
+					return
+				}
+				done <- writeFrame(ctx, receiver.conn, tt.reply)
+			}()
+			got, err := sender.readLaunchPolicyObservationSettings(ctx, verify)
+			select {
+			case serverErr := <-done:
+				if serverErr != nil {
+					t.Fatal(serverErr)
+				}
+			case <-ctx.Done():
+				t.Fatal("broker did not finish responding")
+			}
+			if !verified || (err == nil) != (tt.want != "") || string(got) != tt.want {
+				t.Fatalf("verified = %t, response length = %d, error = %v, want response length %d", verified, len(got), err, len(tt.want))
+			}
+		})
+	}
+}
+
+func TestLaunchPolicyObservationSettingsRequireAuthentication(t *testing.T) {
+	const settings = `{"parents":{"allowed_sids":["S-1-5-21-100-200-300-1002"],"password_verifier":"test-verifier"},"bonus":{"pc_id":"test-pc","pc_private_key_file":"C:\\Keys\\pc.key","trusted_parent_key_files":["C:\\Keys\\parent.pub"]}}`
+	authErr := errors.New("test client identity rejected")
+	missing := errors.New("observation settings are missing")
+	for _, tt := range []struct {
+		name        string
+		settings    string
+		authErr     error
+		settingsErr error
+	}{
+		{name: "configured", settings: settings},
+		{name: "configured but empty", settings: "{}"},
+		{name: "missing", settings: settings, settingsErr: missing},
+		{name: "unauthenticated", settings: settings, authErr: authErr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			sender, receiver := connectTestPipe(t, ctx)
+			done := make(chan error, 1)
+			calls := 0
+			go func() {
+				err := receiver.serveLaunchPolicyOperationWithRules(ctx,
+					func(context.Context) ([]byte, error) {
+						return []byte(`{"operation":"read_observation_settings"}`), tt.authErr
+					},
+					nil, true, nil, nil, nil, nil, nil, nil, nil,
+					func(context.Context) (json.RawMessage, error) {
+						calls++
+						return json.RawMessage(tt.settings), tt.settingsErr
+					})
+				_ = receiver.Close()
+				done <- err
+			}()
+
+			payload, readErr := readFrame(ctx, sender.conn)
+			select {
+			case err := <-done:
+				if tt.authErr != nil {
+					if !errors.Is(err, tt.authErr) || calls != 0 || readErr == nil || payload != nil {
+						t.Fatalf("server error = %v, calls = %d, reply length = %d, read error = %v, want authentication rejection",
+							err, calls, len(payload), readErr)
+					}
+					return
+				}
+				var reply struct {
+					OK       bool            `json:"ok"`
+					Settings json.RawMessage `json:"settings"`
+				}
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				if err := json.Unmarshal(payload, &reply); err != nil {
+					t.Fatal(err)
+				}
+				if calls != 1 || !errors.Is(err, tt.settingsErr) {
+					t.Fatalf("server error = %v, calls = %d, want error %v and one read", err, calls, tt.settingsErr)
+				}
+				if tt.settingsErr != nil {
+					if reply.OK || len(reply.Settings) != 0 {
+						t.Fatal("failed settings read disclosed observation settings")
+					}
+				} else if !reply.OK || string(reply.Settings) != tt.settings {
+					t.Fatal("observation settings reply did not contain the stored object")
+				}
+			case <-ctx.Done():
+				t.Fatal("broker did not finish handling the observation settings request")
+			}
+		})
+	}
+}
+
 func TestLaunchPolicyDeleteAppRuleRequiresAuthentication(t *testing.T) {
 	request := control.ChildAppRuleDelete{
 		ChildID: "S-1-5-21-100-200-300-1001", AppID: "game", ExpectedRevision: "before",
@@ -51,7 +191,7 @@ func TestLaunchPolicyDeleteAppRuleRequiresAuthentication(t *testing.T) {
 							t.Errorf("delete request = %+v, want %+v", got, request)
 						}
 						return deleted, tt.deleteErr
-					})
+					}, nil)
 				_ = receiver.Close()
 				done <- err
 			}()
@@ -176,7 +316,7 @@ func testLaunchPolicyAppRuleWriteAuthenticatesBothPeers(t *testing.T, edit bool)
 						payload, err := readFrame(ctx, receiver.conn)
 						return payload, errors.Join(err, tt.authErr)
 					},
-					nil, true, nil, nil, nil, nil, createApp, editApp, nil)
+					nil, true, nil, nil, nil, nil, createApp, editApp, nil, nil)
 				_ = receiver.Close()
 				done <- err
 			}()
@@ -259,7 +399,7 @@ func TestSendLaunchPolicyAppLimitUpdateVerifiesBrokerAndChecksReply(t *testing.T
 							t.Errorf("update = %+v, want %+v", got, request)
 						}
 						return updated, tt.updateErr
-					}, nil, nil, nil)
+					}, nil, nil, nil, nil)
 				_ = receiver.Close()
 				served <- err
 			}()
@@ -325,7 +465,7 @@ func TestLaunchPolicyAppLimitUpdateRequiresAuthentication(t *testing.T) {
 							t.Errorf("update = %+v, want %+v", got, request)
 						}
 						return updated, tt.updateErr
-					}, nil, nil, nil)
+					}, nil, nil, nil, nil)
 				_ = receiver.Close()
 				done <- err
 			}()
@@ -476,7 +616,7 @@ func TestLaunchPolicyRulesShareImportListener(t *testing.T) {
 						}
 						return nil
 					},
-					nil, nil, load, nil, nil, nil, nil, nil)
+					nil, nil, load, nil, nil, nil, nil, nil, nil)
 			}()
 
 			client, err := Dial(ctx, name)
@@ -569,7 +709,7 @@ func TestLaunchPolicyRulesDispatchRequiresAuthentication(t *testing.T) {
 					func(context.Context) ([]managedapps.ChildProfile, error) {
 						calls++
 						return profiles, nil
-					}, nil, nil, nil, nil)
+					}, nil, nil, nil, nil, nil)
 				_ = receiver.Close()
 				done <- err
 			}()

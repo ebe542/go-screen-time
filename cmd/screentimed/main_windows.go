@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"log"
@@ -22,6 +23,25 @@ import (
 const windowsServiceName = "GoScreenTime"
 
 func main() {
+
+	if len(os.Args) > 1 && os.Args[1] == "initialize-rules" {
+		isService, err := svc.IsWindowsService()
+		if err != nil {
+			log.Fatalf("detect Windows service mode: %v", err)
+		}
+		if isService {
+			log.Fatal("initialize-rules must be run from a console")
+		}
+		if err := runRuleInitializationCommand(os.Args[2:], initializeRules); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return
+			}
+			log.Fatal(err)
+		}
+		log.Print("Rule initialization complete.")
+		return
+	}
+
 	if len(os.Args) > 1 && os.Args[1] == "migrate-rules" {
 		isService, err := svc.IsWindowsService()
 		if err != nil {
@@ -47,6 +67,7 @@ func main() {
 	probeService := flag.String("launch-probe-service", "", "VM test service mode: server, client, or other-client")
 	probeClient := flag.Bool("launch-probe", false, "send a launch policy probe from the console")
 	brokerConfig := flag.String("launch-broker-config", "", "absolute path to the launch policy broker JSON config")
+	brokerRulesDB := flag.String("launch-broker-rules-db", "", "absolute path to the launch policy broker rule database")
 	probeGrantChild := flag.String("launch-probe-grant-child", "", "child SID for the launch grants smoke test")
 	brokerJournal := flag.String("launch-broker-journal", "", "absolute path to the launch policy journal")
 	probeRevoke := flag.Bool("launch-probe-revoke", false, "send an empty grant list in the launch grants smoke test")
@@ -62,6 +83,11 @@ func main() {
 	serviceLog := flag.String("service-log", "", "write service diagnostics to this file")
 	useBrokerRules := flag.Bool("use-broker-rules", false, "load child rules from the launch policy broker")
 	flag.Parse()
+
+	if *brokerConfig != "" && *brokerRulesDB != "" {
+		log.Fatal("choose either -launch-broker-config or -launch-broker-rules-db")
+	}
+	brokerMode := *brokerConfig != "" || *brokerRulesDB != ""
 
 	if err := validateBrokerRulesMode(*useBrokerRules, *enableLaunchBroker); err != nil {
 		log.Fatal(err)
@@ -85,7 +111,7 @@ func main() {
 	}
 
 	if *enableLaunchBroker &&
-		(!isService || *brokerConfig != "" || *probeService != "" || *probeClient || *launchBaseline != "") {
+		(!isService || brokerMode || *probeService != "" || *probeClient || *launchBaseline != "") {
 		log.Fatal("-enable-launch-broker requires the regular registered observation service")
 	}
 
@@ -97,7 +123,7 @@ func main() {
 		log.Fatal("-enable-helper-restart requires -enable-launch-broker")
 	}
 
-	if *probeGrantChild != "" && (*probeService != "client" || *probeClient || *brokerConfig != "") {
+	if *probeGrantChild != "" && (*probeService != "client" || *probeClient || brokerMode) {
 		log.Fatal("-launch-probe-grant-child requires -launch-probe-service client")
 	}
 
@@ -105,13 +131,13 @@ func main() {
 		log.Fatal("-launch-probe-revoke requires -launch-probe-grant-child")
 	}
 
-	if (*brokerConfig == "") != (*brokerJournal == "") {
-		log.Fatal("-launch-broker-config and -launch-broker-journal must be supplied together")
+	if brokerMode != (*brokerJournal != "") {
+		log.Fatal("a launch broker configuration source and -launch-broker-journal must be supplied together")
 	}
 
-	if *brokerConfig != "" {
+	if brokerMode {
 		if !isService {
-			log.Fatal("-launch-broker-config requires a registered Windows service")
+			log.Fatal("launch broker mode requires a registered Windows service")
 		}
 		if *probeService != "" || *probeClient {
 			log.Fatal("choose either launch broker mode or a launch probe mode")
@@ -119,7 +145,7 @@ func main() {
 
 		handler := serviceHandler{
 			run: func(ctx context.Context, ready func()) error {
-				return runLaunchPolicyBroker(ctx, *brokerConfig, ready,
+				return runLaunchPolicyBroker(ctx, *brokerConfig, *brokerRulesDB, ready,
 					func(
 						ctx context.Context,
 						ready func(),
@@ -131,8 +157,10 @@ func main() {
 						createApp func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error),
 						editApp func(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error),
 						deleteApp func(context.Context, control.ChildAppRuleDelete) (control.ChildRules, error),
+						readObservationSettings func(context.Context) (json.RawMessage, error),
 					) error {
-						return serveLaunchBrokerImports(ctx, ready, *brokerJournal, build, closeApps, restartHelper, readRules, updateLimit, createApp, editApp, deleteApp)
+						return serveLaunchBrokerImports(ctx, ready, *brokerJournal, build, closeApps, restartHelper,
+							readRules, updateLimit, createApp, editApp, deleteApp, readObservationSettings)
 					},
 					startWindowsHelperLossClose,
 					startWindowsHelperRestart,
@@ -181,8 +209,11 @@ func main() {
 		return
 	}
 
-	if *configPath == "" || *dbPath == "" {
-		log.Fatal("-config and -db are required")
+	if *dbPath == "" {
+		log.Fatal("-db is required")
+	}
+	if *configPath == "" && !*useBrokerRules {
+		log.Fatal("-config is required unless -use-broker-rules is enabled")
 	}
 
 	if isService {
@@ -191,8 +222,8 @@ func main() {
 		}
 		handler := serviceHandler{
 			run: func(ctx context.Context, ready func()) error {
-				if !filepath.IsAbs(*configPath) || !filepath.IsAbs(*dbPath) {
-					return errors.New("windows service requires absolute -config and -db paths")
+				if !filepath.IsAbs(*dbPath) || (*configPath != "" && !filepath.IsAbs(*configPath)) {
+					return errors.New("windows service requires absolute database and configuration paths")
 				}
 				if *enableLaunchBroker {
 					return observationservice.RunWithLaunchBroker(

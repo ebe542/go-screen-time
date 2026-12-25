@@ -20,6 +20,119 @@ import (
 	"github.com/ebe542/go-screen-time/internal/storage/sqlite"
 )
 
+func TestRunLaunchPolicyBrokerStartsDirectlyFromRulesDatabase(t *testing.T) {
+	const child = "S-1-5-21-100-200-300-1001"
+	const writer = `C:\School\writer.exe`
+	const baseline = `%WINDIR%\explorer.exe`
+	profiles := []managedapps.ChildProfile{{
+		SID: child, Apps: []managedapps.App{{ID: "writer", ExecutablePaths: []string{writer}}},
+	}}
+	registry, err := managedapps.NewRegistry(profiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules, err := control.NewActiveChildRules(registry, nil).ChildRules(child)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	settings := sqlite.BrokerSettings{ExeEnforcementMode: "Enabled", Baseline: []string{baseline}}
+	observation := sqlite.ObservationSettings{
+		Parents: &sqlite.ParentSettings{
+			AllowedSIDs: []string{"S-1-5-21-100-200-300-1002"}, PasswordVerifier: "test-verifier",
+		},
+		Bonus: &sqlite.BonusSettings{
+			PCID: "test-pc", PCPrivateKeyFile: `C:\Keys\pc.key`,
+			TrustedParentKeyFiles: []string{`C:\Keys\parent.pub`},
+		},
+	}
+	for _, tt := range []struct {
+		name        string
+		createDB    bool
+		broker      bool
+		observation bool
+	}{
+		{name: "initialized", createDB: true, broker: true, observation: true},
+		{name: "missing observation settings", createDB: true, broker: true},
+		{name: "missing broker settings", createDB: true},
+		{name: "missing database"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "rules.db")
+			if tt.createDB {
+				db, err := sqlite.OpenRuleDatabase(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tt.observation {
+					err = db.Initialize(profiles, settings, observation)
+				} else {
+					err = db.ImportProfiles(profiles)
+					if err == nil && tt.broker {
+						err = db.SaveBrokerSettings(settings)
+					}
+				}
+				if err := errors.Join(err, db.Close()); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			served, ready := false, false
+			serveErr := errors.New("test broker stopped")
+			err := runLaunchPolicyBroker(context.Background(), "", path, func() {
+				ready = true
+			}, func(ctx context.Context, signalReady func(), build func(map[string][]string, map[string]string) ([]byte, error),
+				_ func(context.Context, observationpipe.HelperLossCloseRequest) error,
+				_ func(context.Context, observationpipe.HelperRestartRequest) error,
+				readRules func(context.Context) ([]managedapps.ChildProfile, error),
+				_ func(context.Context, control.AppLimitUpdate) (control.ChildRules, error),
+				_ func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error),
+				_ func(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error),
+				_ func(context.Context, control.ChildAppRuleDelete) (control.ChildRules, error),
+				readObservationSettings func(context.Context) (json.RawMessage, error)) error {
+				served = true
+				if readRules == nil {
+					t.Fatal("SQLite broker did not expose a rule reader")
+				}
+				if got, err := readRules(ctx); err != nil || !reflect.DeepEqual(got, profiles) {
+					t.Fatalf("broker profiles = %+v, error = %v, want the stored profiles", got, err)
+				}
+				if readObservationSettings == nil {
+					t.Fatal("SQLite broker did not expose observation settings")
+				}
+				payload, err := readObservationSettings(ctx)
+				if tt.observation {
+					var got sqlite.ObservationSettings
+					if err != nil || json.Unmarshal(payload, &got) != nil || !reflect.DeepEqual(got, observation) {
+						t.Fatalf("read observation settings: %v, want the stored settings", err)
+					}
+				} else if err == nil || len(payload) != 0 {
+					t.Fatal("read of missing observation settings must fail without a payload")
+				}
+				xml, err := build(map[string][]string{child: {"writer"}}, map[string]string{child: rules.Revision})
+				if err != nil || !bytes.Contains(xml, []byte(`Type="Exe" EnforcementMode="Enabled"`)) ||
+					!bytes.Contains(xml, []byte(baseline)) || !bytes.Contains(xml, []byte(writer)) {
+					t.Fatalf("policy = %q, error = %v, want stored mode, baseline and writer grant", xml, err)
+				}
+				signalReady()
+				return serveErr
+			}, nil, nil)
+			if tt.broker {
+				if !served || !ready || !errors.Is(err, serveErr) {
+					t.Fatalf("served = %t, ready = %t, error = %v, want broker startup without JSON", served, ready, err)
+				}
+			} else if err == nil || served || ready {
+				t.Fatalf("served = %t, ready = %t, error = %v, want rejection before serving", served, ready, err)
+			}
+			if !tt.createDB {
+				if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("missing database was modified or created: %v", err)
+				}
+			}
+		})
+	}
+}
+
 func TestRunLaunchPolicyBrokerLoadsRuleDatabaseBeforeServing(t *testing.T) {
 	const child = "S-1-5-21-100-200-300-1001"
 	const writer = `C:\School\writer.exe`
@@ -69,7 +182,7 @@ func TestRunLaunchPolicyBrokerLoadsRuleDatabaseBeforeServing(t *testing.T) {
 
 			serveErr := errors.New("test broker stopped")
 			served, ready := false, false
-			err = runLaunchPolicyBroker(context.Background(), configPath, func() {
+			err = runLaunchPolicyBroker(context.Background(), configPath, "", func() {
 				ready = true
 			}, func(_ context.Context, signalReady func(), build func(map[string][]string, map[string]string) ([]byte, error),
 				_ func(context.Context, observationpipe.HelperLossCloseRequest) error,
@@ -78,8 +191,12 @@ func TestRunLaunchPolicyBrokerLoadsRuleDatabaseBeforeServing(t *testing.T) {
 				updateLimit func(context.Context, control.AppLimitUpdate) (control.ChildRules, error),
 				createApp func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error),
 				editApp func(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error),
-				deleteApp func(context.Context, control.ChildAppRuleDelete) (control.ChildRules, error)) error {
+				deleteApp func(context.Context, control.ChildAppRuleDelete) (control.ChildRules, error),
+				readObservationSettings func(context.Context) (json.RawMessage, error)) error {
 				served = true
+				if readObservationSettings != nil {
+					t.Fatal("broker started from JSON unexpectedly exposes observation settings")
+				}
 				if readRules == nil || updateLimit == nil || createApp == nil || editApp == nil || deleteApp == nil {
 					t.Fatal("SQLite broker did not provide the rule handlers")
 				}
@@ -230,7 +347,7 @@ func TestRunLaunchPolicyBrokerLoadsConfigBeforeServing(t *testing.T) {
 			}
 			serveErr := errors.New("test broker stopped")
 			served, ready := false, false
-			err := runLaunchPolicyBroker(context.Background(), configPath, func() {
+			err := runLaunchPolicyBroker(context.Background(), configPath, "", func() {
 				ready = true
 			}, func(_ context.Context, signalReady func(), build func(map[string][]string, map[string]string) ([]byte, error),
 				_ func(context.Context, observationpipe.HelperLossCloseRequest) error,
@@ -239,9 +356,10 @@ func TestRunLaunchPolicyBrokerLoadsConfigBeforeServing(t *testing.T) {
 				updateLimit func(context.Context, control.AppLimitUpdate) (control.ChildRules, error),
 				createApp func(context.Context, control.ChildAppRuleCreate) (control.ChildRules, error),
 				editApp func(context.Context, control.ChildAppRuleEdit) (control.ChildRules, error),
-				deleteApp func(context.Context, control.ChildAppRuleDelete) (control.ChildRules, error)) error {
+				deleteApp func(context.Context, control.ChildAppRuleDelete) (control.ChildRules, error),
+				readObservationSettings func(context.Context) (json.RawMessage, error)) error {
 				served = true
-				if readRules != nil || updateLimit != nil || createApp != nil || editApp != nil || deleteApp != nil {
+				if readRules != nil || updateLimit != nil || createApp != nil || editApp != nil || deleteApp != nil || readObservationSettings != nil {
 					t.Error("JSON broker unexpectedly provided a rule handler")
 				}
 				if ready {

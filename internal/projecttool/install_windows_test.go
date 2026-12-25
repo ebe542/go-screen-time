@@ -336,16 +336,66 @@ func TestWindowsInstallerServicePlan(t *testing.T) {
 		t.Fatalf("planned services = %+v, want the broker and observation service", plan.Services)
 	}
 	broker, observer := plan.Services[0], plan.Services[1]
+	rulesPath := filepath.Join(os.Getenv("ProgramData"), "GoScreenTime", "rules.db")
+	rulesFlag := slices.Index(broker.Arguments, "-launch-broker-rules-db")
 	if broker.Name != "GoScreenTimePolicy" || broker.Account != "LocalSystem" ||
 		broker.Startup != "Automatic" || !broker.Restart ||
-		!slices.Contains(broker.Arguments, "-launch-broker-config") ||
+		rulesFlag < 0 || rulesFlag+1 >= len(broker.Arguments) ||
+		broker.Arguments[rulesFlag+1] != rulesPath ||
+		slices.Contains(broker.Arguments, "-launch-broker-config") ||
 		!slices.Contains(broker.Arguments, "-launch-broker-journal") {
 		t.Errorf("broker plan = %+v, want automatic start, recovery and broker arguments", broker)
 	}
 	if observer.Name != "GoScreenTime" || observer.Account != `NT AUTHORITY\LocalService` ||
 		observer.Startup != "Automatic" || !observer.Restart || observer.ServiceSID != "unrestricted" ||
 		!slices.Contains(observer.DependsOn, broker.Name) ||
-		!slices.Contains(observer.Arguments, "-enable-launch-broker") {
+		!slices.Contains(observer.Arguments, "-enable-launch-broker") ||
+		!slices.Contains(observer.Arguments, "-use-broker-rules") ||
+		slices.Contains(observer.Arguments, "-config") {
 		t.Errorf("observation service plan = %+v, want automatic start, recovery, service SID and broker dependency", observer)
+	}
+}
+
+func TestWindowsInstallerInitializesRulesBeforeRegisteringServices(t *testing.T) {
+	script, err := filepath.Abs(filepath.Join("..", "..", "install.ps1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const check = `
+$ErrorActionPreference = 'Stop'
+$tokens = $null
+$parseErrors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:GST_INSTALLER, [ref]$tokens, [ref]$parseErrors)
+if ($parseErrors.Count -gt 0) { throw $parseErrors[0] }
+$initialize = @($ast.EndBlock.Statements | Where-Object {
+    $_.Extent.Text -match '(?s)^Invoke-SetupTool\s+.*initialize-rules'
+})
+$register = $ast.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'New-Service'
+}, $true)
+if ($initialize.Count -ne 1 -or $null -eq $register -or
+    $initialize[0].Extent.StartOffset -ge $register.Extent.StartOffset) {
+    throw 'Expected a checked initialize-rules command before service registration.'
+}
+$setupTool = $ast.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-SetupTool'
+}, $true)
+. ([scriptblock]::Create($setupTool.Extent.Text))
+try {
+    Invoke-SetupTool $env:ComSpec @('/d', '/c', 'exit 17')
+} catch {
+    if ($_.Exception.Message -like '*failed with exit code 17*') { exit 0 }
+    throw
+}
+throw 'Expected initialization failure to stop installation.'
+`
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", check)
+	cmd.Env = append(cmd.Environ(), "GST_INSTALLER="+script)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("check installer initialization order: %v\n%s", err, output)
 	}
 }
