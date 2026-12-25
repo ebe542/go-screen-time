@@ -62,9 +62,20 @@ func TestNativeToastShortcutRoundTripsAndRepairs(t *testing.T) {
 	check := func(want toastShortcut) {
 		t.Helper()
 		got, err := readNativeToastShortcut(path)
-		if err != nil || !strings.EqualFold(got.Target, want.Target) ||
-			got.Arguments != want.Arguments || got.AppID != want.AppID {
-			t.Fatalf("read shortcut = %+v, error = %v, want %+v", got, err, want)
+		if err != nil {
+			t.Fatalf("read shortcut: %v", err)
+		}
+		// Windows can expand an 8.3 path returned by os.Executable when reading the shortcut.
+		gotFile, err := os.Stat(got.Target)
+		if err != nil {
+			t.Fatalf("stat shortcut target %q: %v", got.Target, err)
+		}
+		wantFile, err := os.Stat(want.Target)
+		if err != nil {
+			t.Fatalf("stat expected target %q: %v", want.Target, err)
+		}
+		if !os.SameFile(gotFile, wantFile) || got.Arguments != want.Arguments || got.AppID != want.AppID {
+			t.Fatalf("read shortcut = %+v, want %+v", got, want)
 		}
 	}
 	check(initial)
