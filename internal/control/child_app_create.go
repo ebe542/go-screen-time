@@ -21,6 +21,13 @@ type AppRuleInput struct {
 	ID              string              `json:"id"`
 	ExecutablePaths []string            `json:"executable_paths"`
 	Policy          *AppTimePolicyInput `json:"policy"`
+	Websites        []WebsiteRuleInput  `json:"websites,omitzero"`
+}
+
+type WebsiteRuleInput struct {
+	ID       string              `json:"id"`
+	Hostname string              `json:"hostname"`
+	Policy   *AppTimePolicyInput `json:"policy,omitempty"`
 }
 
 type AppTimePolicyInput struct {
@@ -110,7 +117,8 @@ func PrepareChildAppRule(
 	return appendChildAppRule(profile, request.App)
 }
 
-func buildChildApp(profile managedapps.ChildProfile, input AppRuleInput) (managedapps.App, error) {
+// BuildApp converts a program and its website rules using the child's budget.
+func (input AppRuleInput) BuildApp(profile managedapps.ChildProfile) (managedapps.App, error) {
 	if len(input.ExecutablePaths) == 0 {
 		return managedapps.App{}, errors.New("app requires an executable path")
 	}
@@ -119,18 +127,37 @@ func buildChildApp(profile managedapps.ChildProfile, input AppRuleInput) (manage
 		ID:              input.ID,
 		ExecutablePaths: slices.Clone(input.ExecutablePaths),
 	}
-	if input.Policy == nil {
-		return app, nil
-	}
-	if profile.DailyBudget == nil {
-		return managedapps.App{}, errors.New("time-limited app requires a daily budget")
+	if input.Policy != nil {
+		if len(input.Websites) > 0 {
+			return managedapps.App{}, errors.New("a browser with website rules must be unrestricted")
+		}
+		if profile.DailyBudget == nil {
+			return managedapps.App{}, errors.New("time-limited app requires a daily budget")
+		}
+		access, err := input.Policy.BuildPolicy(*profile.DailyBudget)
+		if err != nil {
+			return managedapps.App{}, err
+		}
+		app.Policy = access
 	}
 
-	access, err := input.Policy.BuildPolicy(*profile.DailyBudget)
-	if err != nil {
-		return managedapps.App{}, err
+	for _, configured := range input.Websites {
+		site := managedapps.Website{
+			ID:       configured.ID,
+			Hostname: configured.Hostname,
+		}
+		if configured.Policy != nil {
+			if profile.DailyBudget == nil {
+				return managedapps.App{}, fmt.Errorf("time-limited website %q requires a daily budget", site.ID)
+			}
+			access, err := configured.Policy.BuildPolicy(*profile.DailyBudget)
+			if err != nil {
+				return managedapps.App{}, fmt.Errorf("configure website %q: %w", site.ID, err)
+			}
+			site.Policy = access
+		}
+		app.Websites = append(app.Websites, site)
 	}
-	app.Policy = access
 	return app, nil
 }
 
@@ -138,7 +165,7 @@ func appendChildAppRule(
 	profile managedapps.ChildProfile,
 	input AppRuleInput,
 ) (managedapps.ChildProfile, error) {
-	app, err := buildChildApp(profile, input)
+	app, err := input.BuildApp(profile)
 	if err != nil {
 		return managedapps.ChildProfile{}, err
 	}

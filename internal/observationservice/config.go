@@ -212,22 +212,9 @@ func (c childConfig) buildProfile() (managedapps.ChildProfile, error) {
 	}
 
 	for _, configured := range c.Apps {
-		if len(configured.ExecutablePaths) == 0 {
-			return managedapps.ChildProfile{}, fmt.Errorf("app %q requires an executable path", configured.ID)
-		}
-		app := managedapps.App{
-			ID:              configured.ID,
-			ExecutablePaths: configured.ExecutablePaths,
-		}
-		if configured.Policy != nil {
-			if c.Budget == nil {
-				return managedapps.ChildProfile{}, fmt.Errorf("time-limited app %q requires a daily_budget", app.ID)
-			}
-			access, err := configured.Policy.BuildPolicy(budget)
-			if err != nil {
-				return managedapps.ChildProfile{}, fmt.Errorf("configure app %q: %w", app.ID, err)
-			}
-			app.Policy = access
+		app, err := configured.BuildApp(profile)
+		if err != nil {
+			return managedapps.ChildProfile{}, fmt.Errorf("configure app %q: %w", configured.ID, err)
 		}
 		profile.Apps = append(profile.Apps, app)
 	}

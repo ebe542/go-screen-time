@@ -347,6 +347,32 @@ type ChildAppRuleEdit struct {
 	App              AppRuleInput
 }
 
+func preserveOmittedWebsites(input *AppRuleInput, current ChildRules) {
+	if input.Websites != nil {
+		return
+	}
+	for _, app := range current.Apps {
+		if app.ID != input.ID {
+			continue
+		}
+		for _, site := range app.Websites {
+			website := WebsiteRuleInput{
+				ID:       site.ID,
+				Hostname: site.Hostname,
+			}
+			if site.Policy != nil {
+				website.Policy = &AppTimePolicyInput{
+					WeekdayWindows:  site.Policy.WeekdayWindows,
+					WeekendWindows:  site.Policy.WeekendWindows,
+					AppLimitMinutes: site.Policy.AppLimitMinutes,
+				}
+			}
+			input.Websites = append(input.Websites, website)
+		}
+		return
+	}
+}
+
 // PrepareChildAppRuleEdit validates an edit and returns the proposed registry.
 func PrepareChildAppRuleEdit(
 	registry *managedapps.Registry,
@@ -367,7 +393,8 @@ func PrepareChildAppRuleEdit(
 	if !found {
 		return nil, ErrChildRulesNotFound
 	}
-	app, err := buildChildApp(profile, request.App)
+	preserveOmittedWebsites(&request.App, current)
+	app, err := request.App.BuildApp(profile)
 	if err != nil {
 		return nil, err
 	}
@@ -409,7 +436,8 @@ func (r *ActiveChildRules) EditChildAppRule(
 	if !found {
 		return ChildRules{}, ErrChildRulesNotFound
 	}
-	app, err := buildChildApp(baseProfile, request.App)
+	preserveOmittedWebsites(&request.App, rules)
+	app, err := request.App.BuildApp(baseProfile)
 	if err != nil {
 		return ChildRules{}, err
 	}

@@ -1,5 +1,17 @@
 # Screen Time Requirements and Design
 
+## First release acceptance criteria
+
+The first release requires both a graphical parent interface and working website filters in at least one supported browser on Windows 11. Verify the following on an installed system.
+
+- **Parent interface.** After signing in, a parent can select a child, view the current rules and add, edit or remove programs and websites. The interface lets parents choose unrestricted or time-limited access and configure weekday and weekend budgets, allowed hours, individual limits and breaks. It explains invalid settings in plain language and shows which rules were saved. All these tasks must work without a terminal, JSON editing or knowledge of Windows account identifiers.
+- **Browser enforcement.** In the child's account, an approved school site remains usable when media time runs out. An unlisted site is blocked even with time remaining, including when opened from a search result. A time-limited site is available only within its allowed hours and budget. When access ends, an open tab shows a block page and reopening the site remains blocked. Verify the same restrictions in private windows or verify that private browsing is disabled.
+- **End-to-end check.** Ask a parent unfamiliar with the project to configure these rules through the interface and change a website limit. Verify that the browser applies the change, the rules survive a restart and another child's rules stay unchanged.
+- **Full-screen games.** Complete the [full-screen game test](#full-screen-game-test) before release. Warnings must be visible during gameplay, and the game must close at the time limit.
+- **Game launchers and streaming.** Complete the [launcher and streaming test](#launcher-and-streaming-test) before release. When access expires, the child must lose control of the running game and be unable to resume play while the block applies.
+
+The [installation and startup requirements](#first-release-requirement-for-installation-and-startup) also apply, including offline bonus redemption and executable allowlist enforcement.
+
 ## Child accounts and allowlist
 
 Each child uses a separate standard Windows account. Store the Windows security identifier (SID) as the account key and keep each child's rules, counters and grants separate. Parents manage one allowlist per child with entries for desktop programs and websites. Every entry is either unrestricted or time-limited. An unrestricted entry stays available during media blocks and consumes no media budget. A program or website requires an explicit matching entry even while media time is available. Accounts without a child profile are outside the child allowlist.
@@ -10,7 +22,7 @@ The desktop program scope starts with conventional executables. An app may have 
 
 Authorize the browser executable through the program allowlist and apply the website entries to browsing within it. School portals, search engines and research sites can be explicitly approved without limits. A search result opens only if its destination matches a website entry. Parents can give a media site such as YouTube a time-limited entry. Unlisted destinations are blocked at all times.
 
-The parent menu is the place to manage website entries. A managed browser extension reports the active site to the local service and enforces access decisions, including switching an open tab to a block page when access ends. Use Firefox as a candidate for the first Windows feasibility test. Browser setup belongs to Windows administration. Verify that child policies apply to the intended accounts and cover private windows or prevent their use. Also verify that the browser stays available for approved sites and that a restricted site cannot remain usable in an open tab after its time runs out.
+Parents manage website entries in the graphical parent interface. A managed browser extension reports the active site to the local service and enforces access decisions, including switching an open tab to a block page when access ends. Use Firefox as a candidate for the first Windows feasibility test. Browser setup belongs to Windows administration. Verify that child policies apply to the intended accounts and cover private windows or prevent their use. Also verify that the browser stays available for approved sites and that a restricted site cannot remain usable in an open tab after its time runs out.
 
 ## Usage accounting
 
@@ -137,13 +149,40 @@ MSYS2_ARG_CONV_EXCL='*' whoami.exe /user
 | Field | Meaning |
 | --- | --- |
 | `children` | Required array of child profiles. Each profile uses a distinct Windows account SID. |
-| `daily_budget` | Required when an app has a `policy`. Both weekday and weekend allowances are required and use non-negative whole minutes. |
+| `daily_budget` | Required when an app or website has a `policy`. Both weekday and weekend allowances are required and use non-negative whole minutes. |
 | `break` | Optional. When present, both the usage threshold and the break duration must be positive whole minutes. |
 | `apps` | Program allowlist. Each entry has a unique ID within the profile and at least one absolute executable path. Multiple paths on one entry share its usage totals. An empty list allows no programs covered by the allowlist. |
 | `policy` | Omit this field for an unrestricted app. With a policy, an empty or omitted window list means the app is unavailable on those days. |
 | `app_limit_minutes` | Optional individual daily cap. Omit it to use the shared budget without an individual cap. A value of zero blocks usage under the regular app allowance. |
 
-Use `HH:MM` for window boundaries. The start is inclusive and the end is exclusive. Use `00:00` to `24:00` for an all-day window. Split a window that crosses midnight into separate windows on each side of the day boundary. Double backslashes in JSON paths. The loader rejects unknown fields and ambiguous executable assignments. Website entries are planned.
+Use `HH:MM` for window boundaries. The start is inclusive and the end is exclusive. Use `00:00` to `24:00` for an all-day window. Split a window that crosses midnight into separate windows on each side of the day boundary. Double backslashes in JSON paths. The loader rejects unknown fields and ambiguous executable assignments.
+
+#### Website rules in profiles.json
+
+For initial setup, add a browser entry to the child's `apps` array. The installer imports the website rules into `rules.db`. Omit the browser's own `policy` so that approved school sites remain available when media time runs out.
+
+```json
+{
+  "id": "firefox",
+  "executable_paths": ["C:\\Program Files\\Mozilla Firefox\\firefox.exe"],
+  "websites": [
+    {"id": "school", "hostname": "schule.example"},
+    {
+      "id": "media",
+      "hostname": "video.example",
+      "policy": {
+        "weekday_windows": [{"start": "14:00", "end": "19:00"}],
+        "weekend_windows": [{"start": "10:00", "end": "20:00"}],
+        "app_limit_minutes": 30
+      }
+    }
+  ]
+}
+```
+
+Use a unique ID for each app and website within the child profile. A website without a policy is unrestricted. A timed website uses the child's daily budget and break rule. Enter an ASCII hostname without a scheme, port, path or wildcard. Matching ignores case and requires the exact hostname. For example, `portal.schule.example` needs its own entry. Each browser has its own list.
+
+The Go service can load these rules and evaluate a supplied hostname. Enforcing the decision during browsing requires the planned browser integration.
 
 ### Launch broker configuration
 
@@ -366,6 +405,23 @@ Use the registered `GoScreenTime` service and sign in to the test account so the
 4. Try to launch the same app again. With broker enforcement enabled, expect Windows to block the new launch after the broker removes the app's exception. Without broker enforcement, expect another close request when the app returns to the foreground.
 
 The Windows 11 VM test with `Exe: Enabled` and PowerShell blocked displayed two toasts at the 60-second and 30-second warning thresholds. At the one-minute foreground limit, the app closed and Windows prevented a new launch.
+
+#### Full-screen game test
+
+On a Windows 11 PC, use a game that supports exclusive full-screen and borderless full-screen modes. Test each mode separately under a managed child account with the installed helper running and executable enforcement enabled. Use a disposable game session, a fresh one-minute app allowance for each run, all-day access, sufficient shared time and no break or bonus. Enable notification banners and record whether Windows automatically turns on Do Not Disturb during gameplay.
+
+1. Keep the game in the foreground without switching windows. Check that the warning banners are visible over the game at the 60-second and 30-second thresholds. A notification visible only after leaving the game does not satisfy this check.
+2. Continue playing until the limit expires. Verify that the game closes without player input and that Windows blocks a new launch. Record any delay, prompt or continued gameplay after the close request.
+3. Record the game, display mode and results for each warning, closure and relaunch separately. If a banner is missing, check the notification center after the run to distinguish a hidden banner from a missing notification.
+
+#### Launcher and streaming test
+
+Use the same child account, one-minute limit and enforcement settings as in the full-screen test. Run each case with a fresh allowance. Keep the game in the foreground through expiry and verify that the warnings appear during play. Blocking the launcher alone fails the test if the child can still play.
+
+1. **Locally installed game launched through Steam.** Include the game executable in the timed rule. Start the game from Steam and verify that foreground play consumes the allowance. At expiry, the game must close without player input. Try starting it again from Steam and directly from its executable. Both attempts must be blocked.
+2. **Streamed game.** Start a playable stream in the managed client or browser. Verify that foreground play consumes the allowance. At expiry, the child must lose the stream and game controls on this PC. Try reconnecting to the same session while the block applies. For browser streaming, also verify that an approved school site remains accessible.
+
+Record the launcher or streaming client, game, display mode, warnings, interruption and restart or reconnect results for each case.
 
 #### Register the toast shortcut
 
@@ -632,6 +688,8 @@ Use `-create-app-rule` with an app definition file and the current revision from
 In the Windows 11 VM, a parent added an unrestricted rule for `charmap.exe`. Its path appeared in the child's effective AuditOnly policy while the session helper was connected. Both services kept running during the change. The new rule and revision were still present after both services restarted.
 
 Use `-edit-app-rule` with the existing app ID in the definition file and the current revision from `-rules`. The broker validates and saves the replacement rule. Usage remains associated with the app ID. The observation service sends each child's launch grants with the rule revision used to compute them. A missing or stale revision leaves only the Windows baseline for that child in the generated policy.
+
+For browsers, `-rules` lists configured websites under the browser entry. Changing a website rule changes the child's revision. When editing a browser, omit `websites` to preserve the current list, supply a complete replacement list to change it, or use `"websites": []` to remove all website permissions. Use the [website input format](#website-rules-in-profilesjson) for the definition file. The report includes the child's shared budget in each timed policy, but the input takes that budget from the child profile.
 
 In the Windows 11 VM, a parent replaced the executable path for the `charmap` app with `hostname.exe`. The effective AuditOnly policy removed the old path and added the new one while both service process IDs stayed the same. The replacement path and its revision were still present after both services restarted.
 

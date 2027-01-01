@@ -52,6 +52,65 @@ func TestValidateAppLimitUpdate(t *testing.T) {
 	}
 }
 
+func TestChildRulesIncludeWebsitesInReportAndRevision(t *testing.T) {
+	read := func(limit time.Duration) ChildRules {
+		t.Helper()
+		registry, err := managedapps.NewRegistry([]managedapps.ChildProfile{{
+			SID: activeRulesTestChild,
+			Apps: []managedapps.App{{
+				ID: "firefox", ExecutablePaths: []string{`C:\Firefox\firefox.exe`},
+				Websites: []managedapps.Website{
+					{ID: "school", Hostname: "schule.example"},
+					{ID: "media", Hostname: "video.example", Policy: &policy.AppAccessPolicy{
+						SharedBudget: policy.DailyBudget{WeekdayLimit: time.Hour, WeekendLimit: 2 * time.Hour},
+						AppLimit:     &policy.AppDailyLimit{Limit: limit},
+					}},
+				},
+			}},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rules, err := readChildRules(registry.Profile, activeRulesTestChild)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rules
+	}
+
+	rules := read(30 * time.Minute)
+	data, err := json.Marshal(rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report struct {
+		Apps []struct {
+			Websites []struct {
+				ID       string          `json:"id"`
+				Hostname string          `json:"hostname"`
+				Policy   *ChildAppPolicy `json:"policy"`
+			} `json:"websites"`
+		} `json:"apps"`
+	}
+	if err := json.Unmarshal(data, &report); err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Apps) != 1 || len(report.Apps[0].Websites) != 2 {
+		t.Fatalf("rules = %s, want two websites under Firefox", data)
+	}
+	school, media := report.Apps[0].Websites[0], report.Apps[0].Websites[1]
+	if school.ID != "school" || school.Hostname != "schule.example" || school.Policy != nil ||
+		media.ID != "media" || media.Hostname != "video.example" || media.Policy == nil ||
+		media.Policy.AppLimitMinutes == nil || *media.Policy.AppLimitMinutes != 30 ||
+		media.Policy.SharedBudget != (ChildSharedBudget{WeekdayMinutes: 60, WeekendMinutes: 120}) {
+		t.Errorf("rules = %s, want unrestricted school and timed media rules", data)
+	}
+	if rules.Revision == "" || read(30*time.Minute).Revision != rules.Revision ||
+		read(15*time.Minute).Revision == rules.Revision {
+		t.Error("revision must be stable for identical rules and change with the website limit")
+	}
+}
+
 func TestParentSessionChildRulesReturnsEffectiveRules(t *testing.T) {
 	const parentSID = "S-1-5-21-100-200-300-1001"
 	const childSID = "S-1-5-21-100-200-300-1002"

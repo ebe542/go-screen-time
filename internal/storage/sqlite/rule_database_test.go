@@ -192,6 +192,54 @@ func TestRuleDatabasePersistsBrokerSettings(t *testing.T) {
 	}
 }
 
+func TestRuleDatabaseUpdatesSnapshotWithoutWebsiteField(t *testing.T) {
+	// This is the exact JSON written before managedapps.App had a Websites field.
+	const legacy = `[{"SID":"S-1-5-21-100-200-300-1001","Apps":[{"ID":"firefox","ExecutablePaths":["C:\\Firefox\\firefox.exe"],"Policy":null}],"BreakRule":{"After":0,"Duration":0},"DailyBudget":null}]`
+	path := filepath.Join(t.TempDir(), "rules.db")
+	open := func() *RuleDatabase {
+		t.Helper()
+		db, err := OpenRuleDatabase(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		return db
+	}
+	db := open()
+	if _, err := db.db.Exec("INSERT INTO rule_snapshot (id, profiles_json) VALUES (1, ?)", legacy); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db = open()
+	current, err := db.Profiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(current) != 1 || len(current[0].Apps) != 1 || len(current[0].Apps[0].Websites) != 0 {
+		t.Fatalf("legacy profiles = %#v, want one browser without website rules", current)
+	}
+	replacement := []managedapps.ChildProfile{{
+		SID: current[0].SID,
+		Apps: []managedapps.App{{
+			ID: "firefox", ExecutablePaths: []string{`C:\Firefox\firefox.exe`},
+			Websites: []managedapps.Website{{ID: "school", Hostname: "schule.example"}},
+		}},
+	}}
+	if err := db.ReplaceProfiles(current, replacement); err != nil {
+		t.Fatalf("add a website to the current legacy snapshot: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := open().Profiles()
+	if err != nil || !reflect.DeepEqual(got, replacement) {
+		t.Fatalf("profiles after reopen = %#v, error = %v, want %#v", got, err, replacement)
+	}
+}
+
 func TestRuleDatabaseReplacesProfilesOnlyFromCurrentSnapshot(t *testing.T) {
 	const child = "S-1-5-21-100-200-300-1001"
 	profilesWithLimit := func(limit time.Duration) []managedapps.ChildProfile {
@@ -288,6 +336,24 @@ func TestRuleDatabaseImportsProfilesOnceAndPreservesThemOnReopen(t *testing.T) {
 					},
 				},
 				{ID: "writer", ExecutablePaths: []string{`C:\School\writer.exe`}},
+				{
+					ID: "firefox", ExecutablePaths: []string{`C:\Firefox\firefox.exe`},
+					Websites: []managedapps.Website{
+						{ID: "school", Hostname: "schule.example"},
+						{
+							ID: "media", Hostname: "video.example",
+							Policy: &policy.AppAccessPolicy{
+								Schedule: policy.UsageSchedule{
+									WeekdayWindows: []policy.UsageWindow{window(14, 30, 19, 0)},
+									WeekendWindows: []policy.UsageWindow{window(10, 0, 24, 0)},
+								},
+								SharedBudget: budget,
+								AppLimit:     &policy.AppDailyLimit{Limit: 30 * time.Minute},
+								BreakRule:    breakRule,
+							},
+						},
+					},
+				},
 			},
 		},
 		{SID: "S-1-5-21-100-200-300-1002"},

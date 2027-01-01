@@ -2,6 +2,12 @@
 
 A Windows 11 parental control project written in Go. Each child has a policy tied to their Windows account. Parents allow specific programs and websites, with optional time limits. Unrestricted school and productivity tools stay available when media time runs out.
 
+## First release goal
+
+The first release must let parents manage each child's program and website rules in a graphical interface without editing configuration files or running commands. A managed browser must enforce those rules, including blocking unlisted sites and ending access to an open site when its time runs out.
+
+Before release, verify that players can see warning toasts during full-screen gameplay and that time expiry ends the current game, including games launched through Steam and streamed games.
+
 ## Planned features
 
 - A strict allowlist of programs and websites per child, with unrestricted and time-limited entries.
@@ -10,10 +16,10 @@ A Windows 11 parental control project written in Go. Each child has a policy tie
 - Required breaks after a configurable amount of use.
 - Bonus minutes granted directly in the parent menu or redeemed offline from a signed, encrypted message sent by a parent.
 - Separate usage history and limits for each child's Windows account.
-- A password-protected parent menu for managing rules, granting time and reviewing usage.
+- A password-protected parent interface for managing rules, granting time and reviewing usage.
 - Enforcement of app restrictions and website restrictions in a managed browser.
 
-The project is at the design stage. The [specification](docs/specification.md) defines proposed defaults, the Windows enforcement design and acceptance criteria.
+The [specification](docs/specification.md#first-release-acceptance-criteria) describes the release criteria, proposed defaults and Windows enforcement design.
 
 ## Requirements
 

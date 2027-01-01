@@ -29,9 +29,16 @@ type ChildBreak struct {
 }
 
 type ChildAppRule struct {
-	ID              string          `json:"id"`
-	ExecutablePaths []string        `json:"executable_paths"`
-	Policy          *ChildAppPolicy `json:"policy,omitempty"`
+	ID              string             `json:"id"`
+	ExecutablePaths []string           `json:"executable_paths"`
+	Policy          *ChildAppPolicy    `json:"policy,omitempty"`
+	Websites        []ChildWebsiteRule `json:"websites,omitempty"`
+}
+
+type ChildWebsiteRule struct {
+	ID       string          `json:"id"`
+	Hostname string          `json:"hostname"`
+	Policy   *ChildAppPolicy `json:"policy,omitempty"`
 }
 
 type ChildAppPolicy struct {
@@ -123,20 +130,17 @@ func readChildRules(
 		}
 	}
 	for _, app := range profile.Apps {
-		entry := ChildAppRule{ID: app.ID, ExecutablePaths: app.ExecutablePaths}
-		if access := app.Policy; access != nil {
-			entry.Policy = &ChildAppPolicy{
-				SharedBudget: ChildSharedBudget{
-					WeekdayMinutes: int64(access.SharedBudget.WeekdayLimit / time.Minute),
-					WeekendMinutes: int64(access.SharedBudget.WeekendLimit / time.Minute),
-				},
-				WeekdayWindows: convertChildWindows(access.Schedule.WeekdayWindows),
-				WeekendWindows: convertChildWindows(access.Schedule.WeekendWindows),
-			}
-			if access.AppLimit != nil {
-				minutes := int64(access.AppLimit.Limit / time.Minute)
-				entry.Policy.AppLimitMinutes = &minutes
-			}
+		entry := ChildAppRule{
+			ID:              app.ID,
+			ExecutablePaths: app.ExecutablePaths,
+			Policy:          childAppPolicy(app.Policy),
+		}
+		for _, site := range app.Websites {
+			entry.Websites = append(entry.Websites, ChildWebsiteRule{
+				ID:       site.ID,
+				Hostname: site.Hostname,
+				Policy:   childAppPolicy(site.Policy),
+			})
 		}
 		result.Apps = append(result.Apps, entry)
 	}
@@ -147,6 +151,25 @@ func readChildRules(
 	revision := sha256.Sum256(encoded)
 	result.Revision = hex.EncodeToString(revision[:])
 	return result, nil
+}
+
+func childAppPolicy(access *policy.AppAccessPolicy) *ChildAppPolicy {
+	if access == nil {
+		return nil
+	}
+	result := &ChildAppPolicy{
+		SharedBudget: ChildSharedBudget{
+			WeekdayMinutes: int64(access.SharedBudget.WeekdayLimit / time.Minute),
+			WeekendMinutes: int64(access.SharedBudget.WeekendLimit / time.Minute),
+		},
+		WeekdayWindows: convertChildWindows(access.Schedule.WeekdayWindows),
+		WeekendWindows: convertChildWindows(access.Schedule.WeekendWindows),
+	}
+	if access.AppLimit != nil {
+		minutes := int64(access.AppLimit.Limit / time.Minute)
+		result.AppLimitMinutes = &minutes
+	}
+	return result
 }
 
 func convertChildWindows(windows []policy.UsageWindow) []ChildUsageWindow {

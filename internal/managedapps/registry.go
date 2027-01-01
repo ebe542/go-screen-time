@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"path"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -24,6 +25,14 @@ type App struct {
 	ID              string
 	ExecutablePaths []string
 	Policy          *policy.AppAccessPolicy
+	Websites        []Website `json:",omitempty"`
+}
+
+// Website defines access to one exact hostname within a browser.
+type Website struct {
+	ID       string
+	Hostname string
+	Policy   *policy.AppAccessPolicy
 }
 
 // Assignment identifies the child and app that a policy applies to.
@@ -69,6 +78,30 @@ func NewRegistry(profiles []ChildProfile) (*Registry, error) {
 			}
 			appIDs[app.ID] = struct{}{}
 
+			hostnames := make(map[string]struct{}, len(app.Websites))
+			for j := range app.Websites {
+				site := &app.Websites[j]
+				if strings.TrimSpace(site.ID) == "" {
+					return nil, fmt.Errorf("website for app %q requires an ID", app.ID)
+				}
+				if _, exists := appIDs[site.ID]; exists {
+					return nil, fmt.Errorf("duplicate rule ID %q for SID %q", site.ID, profile.SID)
+				}
+				appIDs[site.ID] = struct{}{}
+
+				if !validWebsiteHostname(site.Hostname) {
+					return nil, fmt.Errorf("invalid hostname %q for app %q", site.Hostname, app.ID)
+				}
+				hostname := strings.ToLower(site.Hostname)
+				if _, exists := hostnames[hostname]; exists {
+					return nil, fmt.Errorf("duplicate hostname %q for app %q", site.Hostname, app.ID)
+				}
+				hostnames[hostname] = struct{}{}
+
+				if site.Policy != nil {
+					site.Policy.BreakRule = profile.BreakRule
+				}
+			}
 			assignment := Assignment{
 				ChildID: profile.SID,
 				AppID:   app.ID,
@@ -120,6 +153,20 @@ func executableKey(executable string) (string, bool) {
 		return "", false
 	}
 	return executable[:2] + cleaned, true
+}
+
+var hostnameLabel = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
+
+func validWebsiteHostname(hostname string) bool {
+	if len(hostname) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(hostname, ".") {
+		if !hostnameLabel.MatchString(label) {
+			return false
+		}
+	}
+	return true
 }
 
 // BreakRules returns a copy of the configured child break rules.
@@ -202,18 +249,27 @@ func cloneChildProfile(profile ChildProfile) ChildProfile {
 	for i := range profile.Apps {
 		app := &profile.Apps[i]
 		app.ExecutablePaths = slices.Clone(app.ExecutablePaths)
-		if app.Policy == nil {
-			continue
+		app.Policy = cloneAccessPolicy(app.Policy)
+		app.Websites = slices.Clone(app.Websites)
+		for j := range app.Websites {
+			site := &app.Websites[j]
+			site.Policy = cloneAccessPolicy(site.Policy)
 		}
-
-		access := *app.Policy
-		access.Schedule.WeekdayWindows = slices.Clone(access.Schedule.WeekdayWindows)
-		access.Schedule.WeekendWindows = slices.Clone(access.Schedule.WeekendWindows)
-		if access.AppLimit != nil {
-			limit := *access.AppLimit
-			access.AppLimit = &limit
-		}
-		app.Policy = &access
 	}
 	return profile
+}
+
+func cloneAccessPolicy(source *policy.AppAccessPolicy) *policy.AppAccessPolicy {
+	if source == nil {
+		return nil
+	}
+
+	access := *source
+	access.Schedule.WeekdayWindows = slices.Clone(access.Schedule.WeekdayWindows)
+	access.Schedule.WeekendWindows = slices.Clone(access.Schedule.WeekendWindows)
+	if access.AppLimit != nil {
+		limit := *access.AppLimit
+		access.AppLimit = &limit
+	}
+	return &access
 }

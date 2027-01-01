@@ -112,6 +112,82 @@ const validProfileJSON = `{
   ]
 }`
 
+func TestLoadRuleInitializationConfigImportsWebsites(t *testing.T) {
+	const profileJSON = `{
+		"children": [{
+			"sid": "S-1-5-21-100-200-300-1001",
+			"daily_budget": {"weekday_minutes": 120, "weekend_minutes": 180},
+			"break": {"after_minutes": 45, "duration_minutes": 10},
+			"apps": [{
+				"id": "firefox",
+				"executable_paths": ["C:\\Firefox\\firefox.exe"],
+				"websites": [
+					{"id": "school", "hostname": "schule.example"},
+					{"id": "media", "hostname": "video.example", "policy": {
+						"weekday_windows": [{"start": "14:00", "end": "19:00"}],
+						"weekend_windows": [{"start": "10:00", "end": "20:00"}],
+						"app_limit_minutes": 30
+					}}
+				]
+			}]
+		}]
+	}`
+	registry, _, err := LoadRuleInitializationConfig(strings.NewReader(profileJSON), "profiles.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile, found := registry.Profile(configTestSID)
+	if !found || len(profile.Apps) != 1 {
+		t.Fatalf("profile = %+v, want one browser", profile)
+	}
+	browser := profile.Apps[0]
+	if browser.ID != "firefox" || browser.Policy != nil || len(browser.Websites) != 2 {
+		t.Fatalf("browser = %+v, want an unrestricted browser with two websites", browser)
+	}
+	school, media := browser.Websites[0], browser.Websites[1]
+	if school.ID != "school" || school.Hostname != "schule.example" || school.Policy != nil {
+		t.Errorf("school = %+v, want unrestricted access", school)
+	}
+	if media.ID != "media" || media.Hostname != "video.example" || media.Policy == nil {
+		t.Fatalf("media = %+v, want a timed website", media)
+	}
+	access := media.Policy
+	if access.AppLimit == nil || access.AppLimit.Limit != 30*time.Minute ||
+		access.SharedBudget.WeekdayLimit != 120*time.Minute || access.SharedBudget.WeekendLimit != 180*time.Minute ||
+		access.BreakRule != (policy.BreakRule{After: 45 * time.Minute, Duration: 10 * time.Minute}) ||
+		len(access.Schedule.WeekdayWindows) != 1 || len(access.Schedule.WeekendWindows) != 1 {
+		t.Errorf("website policy = %+v, want the configured limit, budget, break and windows", access)
+	}
+}
+
+func TestLoadRuleInitializationConfigValidatesWebsites(t *testing.T) {
+	const budget = `"daily_budget":{"weekday_minutes":120,"weekend_minutes":180},`
+	const browser = `"id":"firefox","executable_paths":["C:\\Firefox\\firefox.exe"],`
+	const school = `"websites":[{"id":"school","hostname":"schule.example"}]`
+	const media = `"websites":[{"id":"media","hostname":"video.example","policy":{"app_limit_minutes":30}}]`
+	for _, tt := range []struct {
+		name    string
+		child   string
+		app     string
+		wantErr bool
+	}{
+		{"unrestricted website without budget", "", school, false},
+		{"timed browser with websites", budget, `"policy":{"app_limit_minutes":30},` + school, true},
+		{"timed website without budget", "", media, true},
+		{"invalid hostname", "", `"websites":[{"id":"school","hostname":"*.example"}]`, true},
+		{"invalid time limit", budget, `"websites":[{"id":"media","hostname":"video.example","policy":{"app_limit_minutes":-1}}]`, true},
+		{"unknown website field", "", `"websites":[{"id":"school","hostname":"schule.example","extra":true}]`, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			document := `{"children":[{"sid":"` + configTestSID + `",` + tt.child + `"apps":[{` + browser + tt.app + `}]}]}`
+			_, _, err := LoadRuleInitializationConfig(strings.NewReader(document), "profiles.json")
+			if (err != nil) != tt.wantErr {
+				t.Errorf("load initial profiles: %v, want error = %t", err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestLoadRegistryAppliesChildAndAppRules(t *testing.T) {
 	registry, err := LoadRegistry(strings.NewReader(validProfileJSON))
 	if err != nil {

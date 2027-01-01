@@ -1,6 +1,7 @@
 package control
 
 import (
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -9,6 +10,81 @@ import (
 	"github.com/ebe542/go-screen-time/internal/managedapps"
 	"github.com/ebe542/go-screen-time/internal/policy"
 )
+
+func TestEditBrowserPreservesOmittedWebsitesAndClearsExplicitEmptyList(t *testing.T) {
+	const childID = activeRulesTestChild
+	base := activeRulesTestRegistry(t)
+	active := NewActiveChildRules(base, nil)
+	initial, err := active.ChildRules(childID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved policy.StoredAppRule
+	save := func(rule policy.StoredAppRule) error {
+		saved = rule
+		return nil
+	}
+	created, err := active.CreateChildAppRule(ChildAppRuleCreate{
+		ChildID: childID, ExpectedRevision: initial.Revision,
+		App: AppRuleInput{
+			ID: "firefox", ExecutablePaths: []string{`C:\Firefox\firefox.exe`},
+			Websites: []WebsiteRuleInput{{ID: "school", Hostname: "schule.example"}},
+		},
+	}, save)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name      string
+		input     string
+		wantSites int
+	}{
+		{"omitted", `{"id":"firefox","executable_paths":["C:\\New\\firefox.exe"]}`, 1},
+		{"empty list", `{"id":"firefox","executable_paths":["C:\\New\\firefox.exe"],"websites":[]}`, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var input AppRuleInput
+			if err := json.Unmarshal([]byte(tt.input), &input); err != nil {
+				t.Fatal(err)
+			}
+			data, err := json.Marshal(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var transmitted AppRuleInput
+			if err := json.Unmarshal(data, &transmitted); err != nil {
+				t.Fatal(err)
+			}
+			request := ChildAppRuleEdit{ChildID: childID, ExpectedRevision: created.Revision, App: transmitted}
+			proposed, err := PrepareChildAppRuleEdit(active.Registry(), request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			updated, err := active.EditChildAppRule(request, save)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if updated.Revision == created.Revision {
+				t.Error("edit did not change the revision")
+			}
+			created = updated
+			reloaded, err := LoadStoredChildAppRules(base, []policy.StoredAppRule{saved})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for name, registry := range map[string]*managedapps.Registry{
+				"proposed": proposed, "active": active.Registry(), "reloaded": reloaded,
+			} {
+				profile, _ := registry.Profile(childID)
+				browser := profile.Apps[len(profile.Apps)-1]
+				if browser.ID != "firefox" || len(browser.Websites) != tt.wantSites ||
+					(tt.wantSites == 1 && browser.Websites[0].Hostname != "schule.example") {
+					t.Errorf("%s browser = %+v, want %d website rules", name, browser, tt.wantSites)
+				}
+			}
+		})
+	}
+}
 
 func TestEditChildAppRuleReplacesSettingsAndClearsOverride(t *testing.T) {
 	const childID = activeRulesTestChild
